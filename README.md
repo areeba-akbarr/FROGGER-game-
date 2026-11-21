@@ -1,6 +1,6 @@
 # 🐸 FROGGER – Intel 8088 Assembly Language Game
 
-A fully playable **Frogger-inspired arcade game** developed in Intel 8088 Assembly Language using NASM. This project was developed as part of the Computer Organization and Assembly Language (COAL) course for Fall 2026.
+A fully playable **Frogger-inspired arcade game** developed in Intel 8088 Assembly Language using NASM. This project was developed as part of the Computer Organization and Assembly Language (COAL).
 
 The game recreates the classic Frogger experience in DOS text mode, featuring animated vehicles, real-time keyboard input, countdown timers, collision detection, multiple difficulty levels, and custom-designed graphical screens.
 
@@ -185,7 +185,6 @@ FROGGER/
 **Areeba Akbar**
 
 Computer Organization and Assembly Language (COAL)  
-Fall 2026
 
 ## 🎓 Academic Project
 
