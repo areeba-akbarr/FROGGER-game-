@@ -1,41 +1,8 @@
-; ==========================================================================
-; FROGGER  -  COAL Project (Option 3)           PHASE III: Interrupts
-; Fall 2026  |  8088 Assembly  |  NASM  |  runs in DOSBox as a .COM file
-;
-; Build:  nasm frogger.asm -f bin -o frogger.com
-; Run:    frogger.com   (intro screen, press a key, then play)
-; Keys:   arrow keys move the frog,  ESC asks "Are you sure?"  (Y / N)
-;
-; PHASE III - how the game runs now (no more polling):
-;   Part A  keyboard ISR (int 9)  : reads the scan code from port 0x60, moves
-;                                   the frog on arrow keys, ESC pauses the game
-;   Part B  software interrupts   : int 16h reads the Y / N answer, int 10h
-;                                   hides the cursor, int 21h ends the program
-;                                   intro screen + end screen with the score
-;   Part C  timer ISR (int 8)     : 18.2 times a second it moves the lanes and
-;                                   counts down the 30 second crossing timer
-; Both original vectors (int 8 and int 9) are saved, our ISRs are chained to
-; the old ones where needed, and the originals are restored before the
-; program ends.
-;
-; SCREEN MAP (text mode 80x25, video memory at 0xB800)
-; Every "game row" is 2 text rows tall, so one frog step = 2 text rows.
-;
-;   text row  0      HUD   : SCORE / LIVES / title / TIME
-;   text rows 1-4    HOME  : river with 3 green lily-pad slots on rows 3-4
-;   text rows 5-10   3 car lanes  (lane 0,1,2 = tops at rows 5,7,9)
-;   text rows 11-14  MEDIAN: safe strip (purple)
-;   text rows 15-20  3 car lanes  (lane 3,4,5 = tops at rows 15,17,19)
-;   text rows 21-23  START : safe strip, frog sits on rows 21-22
-;   text row  24     FOOTER: the controls
-;
-; Lane 0 is the lane closest to home (fastest), lane 5 is closest to start.
-; ==========================================================================
 
 [org 0x0100]
         jmp start
 
-; ---------------------------- constants -----------------------------------
+; constants 
 HUD_COLOR            equ 0x1F            ; white on blue
 HUD_NUMBER_COLOR     equ 0x1E            ; yellow on blue
 HOME_COLOR           equ 0x1F            ; white on blue (the river)
@@ -52,7 +19,7 @@ CARS_PER_LANE        equ 4               ; cars in each lane
         push ax
 %endmacro
 
-; ------------------------------ game state --------------------------------
+; game state 
 player_score:      dw 0
 lives_left:      dw 3
 seconds_left:   dw 30               ; seconds left for this crossing
@@ -70,7 +37,7 @@ slot_filled:   dw 0, 0, 0          ; 1 when that slot already holds a frog
 frogs_home:    dw 0                ; frogs that reached home in this game
 best_score:    dw 0                ; best score since the program started
 
-; ------------------------------ strings -----------------------------------
+; strings 
 score_label:   db 'SCORE', 0
 lives_label:   db 'LIVES', 0
 time_label:    db 'TIME', 0
@@ -101,7 +68,7 @@ btn_home2:  db 'HOME SCREEN', 0
 btn_exit1:  db 'EXIT TO', 0
 btn_exit2:  db 'DOS', 0
 
-; ---------------------- pictures for the results screen -------------
+;pictures for the results screen 
 ; Each picture is a list of text rows ending with an empty row. The block
 ; characters are 0xDB (full), 0xDF (upper half) and 0xDC (lower half).
 ; trophy (11 wide, 7 tall)
@@ -124,7 +91,7 @@ pic_frog:    db 0x20,0x20,0xDB,0xDB,0x20,0x20,0x20,0xDB,0xDB,0x20,0x20,0      ; 
 home_label:  db 'H O M E', 0
 safe_label:  db 'S A F E   Z O N E', 0
 
-; ---------------------------- splash screen data --------------------------
+; splash screen data
 ; Big letters: each glyph is 5 rows, one byte per row. The left-most pixel
 ; is bit 7. Every pixel is drawn 2 columns wide. A word is a list of glyph
 ; numbers that ends with 0xFF.
@@ -166,7 +133,7 @@ sure_text:  db 'ARE YOU SURE YOU WANT TO EXIT THE GAME?', 0
 sure_keys:  db '[ Y ]  YES            [ N ]  NO', 0
 res_exit_only: db 'PRESS ANY KEY TO EXIT TO DOS', 0
 
-; ---------------------- rectangle tables (data driven) --------------------
+; rectangle tables (data driven)
 ; each entry: top row, left col, height, width, cell (attribute<<8 | char)
 background_table:    dw 0,  0, 1, 80, 0x1F20     ; HUD bar (white on blue)
             dw 1,  0, 4, 80, 0x197E     ; river (waves on blue)
@@ -184,7 +151,7 @@ slot_table:  dw 3, 12, 2, 8, 0x2AB0      ; home slot 1 (green lily pad)
 slot_table_end:
 SLOT_COUNT           equ (slot_table_end - slot_table) / 10
 
-; ------------------------------ lane tables -------------------------------
+; lane tables
 ; one word per lane, lane 0 = nearest home
 lane_row:    dw 5, 7, 9, 15, 17, 19          ; top text row of each lane
 lane_direction:    dw 1, -1, 1, -1, 1, -1          ; +1 right, -1 left (neighbours differ)
@@ -204,11 +171,9 @@ car_start_col: dw 3, 23, 43, 63
 car_col:    times 24 dw 0               ; live car columns (copied from car_start_col)
 CAR_TOTAL   equ LANE_COUNT * CARS_PER_LANE
 
-; ==========================================================================
 ; initgame - puts the game state variables at their starting values
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 initgame:   push ax
             push cx
             push si
@@ -246,11 +211,9 @@ initgame:   push ax
             pop ax
             ret
 
-; ==========================================================================
 ; clrscr - clears the whole screen (space, normal attribute)
 ; Parameters : none
 ; Registers changed : none (ES, AX, CX, DI saved and restored)
-; ==========================================================================
 clrscr:     push es
             push ax
             push cx
@@ -268,11 +231,9 @@ clrscr:     push es
             pop es
             ret
 
-; ==========================================================================
 ; fillrect - fills a rectangle of screen cells with one char+attribute word
 ; Parameters (pushed in this order): top row, left col, height, width, cell
 ; Registers changed : none
-; ==========================================================================
 fillrect:   push bp
             mov bp, sp
             push ax
@@ -306,11 +267,9 @@ fr_row:     mov di, bx
             pop bp
             ret 10
 
-; ==========================================================================
 ; drawrects - draws every rectangle listed in a table using fillrect
 ; Parameters (pushed in this order): offset of table, number of entries
 ; Registers changed : none
-; ==========================================================================
 drawrects:  push bp
             mov bp, sp
             push bx
@@ -330,12 +289,10 @@ dr_next:    push word [bx]          ; top
             pop bp
             ret 4
 
-; ==========================================================================
 ; printstr - prints a zero-terminated string at a screen position
 ; Parameters (pushed in this order): x (column), y (row), attribute,
 ;            offset of string
 ; Registers changed : none
-; ==========================================================================
 printstr:   push bp
             mov bp, sp
             push ax
@@ -364,12 +321,10 @@ ps_done:    pop es
             pop bp
             ret 8
 
-; ==========================================================================
 ; printnum - prints a decimal number with leading zeros (fixed width)
 ; Parameters (pushed in this order): x, y, attribute, number, width
 ; Registers changed : none
 ; Note: if the number needs more digits than width, the top digits are lost
-; ==========================================================================
 printnum:   push bp
             mov bp, sp
             push ax
@@ -408,11 +363,9 @@ pn_out:     pop dx                  ; left-most digit comes out first
             pop bp
             ret 10
 
-; ==========================================================================
 ; hidecursor - moves the blinking cursor below the screen so it is invisible
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 hidecursor: push ax
             push bx
             push dx
@@ -425,12 +378,10 @@ hidecursor: push ax
             pop ax
             ret
 
-; ==========================================================================
 ; drawbackground - draws HUD bar, home band, roads, median, start strip
 ;                  and the "HOME" and "SAFE ZONE" labels
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 drawbackground:
             push ax
             PUSHI background_table
@@ -451,11 +402,9 @@ drawbackground:
             pop ax
             ret
 
-; ==========================================================================
 ; drawslots - draws the 3 home slots, with a frog inside each filled slot
 ; Parameters : none (reads slot_col and slot_filled)
 ; Registers changed : none
-; ==========================================================================
 drawslots:  push ax
             push cx
             push si
@@ -478,13 +427,11 @@ ds_skip:    add si, 2
             pop ax
             ret
 
-; ==========================================================================
 ; drawcar - draws one car (6 wide, 2 rows tall) facing its direction.
 ;            A car near the right edge continues on the left edge.
 ; Parameters (pushed in this order): x, y (top row), attribute,
 ;            direction (1 = right, -1 = left)
 ; Registers changed : none
-; ==========================================================================
 drawcar:    push bp
             mov bp, sp
             push ax
@@ -530,11 +477,9 @@ dcar_next:  loop dcar_cell
             pop bp
             ret 8
 
-; ==========================================================================
 ; drawlane - clears one lane and draws its 4 cars
 ; Parameters (pushed): lane number * 2 (offset into the lane tables)
 ; Registers changed : none
-; ==========================================================================
 drawlane:   push bp
             mov bp, sp
             push ax
@@ -566,11 +511,9 @@ dl_car:     push word [car_col+bx]
             pop bp
             ret 2
 
-; ==========================================================================
 ; drawcars - draws all cars of all 6 lanes
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 drawcars:   push cx
             push si
             xor si, si              ; si = lane * 2
@@ -583,11 +526,9 @@ dc_lane:    push si
             pop cx
             ret
 
-; ==========================================================================
 ; drawfrogat - draws the frog picture (frog_cells) at any screen position
 ; Parameters (pushed in this order): x (column), y (top row)
 ; Registers changed : none
-; ==========================================================================
 drawfrogat: push bp
             mov bp, sp
             push ax
@@ -619,21 +560,17 @@ daf_cell:   mov ax, [frog_cells+bx]
             pop bp
             ret 4
 
-; ==========================================================================
 ; drawfrog - draws the frog (4 wide, 2 tall) at frog_col, frog_row
 ; Parameters : none (reads frog_col and frog_row)
 ; Registers changed : none
-; ==========================================================================
 drawfrog:   push word [frog_col]
             push word [frog_row]
             call drawfrogat
             ret
 
-; ==========================================================================
 ; drawhearts - draws the lives as red hearts in the HUD (3 places)
 ; Parameters : none (reads lives_left)
 ; Registers changed : none
-; ==========================================================================
 drawhearts: push ax
             push bx
             push cx
@@ -659,11 +596,9 @@ dh_put:     mov [es:di], ax
             pop ax
             ret
 
-; ==========================================================================
 ; drawhud - draws row 0: score, lives, level, title and time
 ; Parameters : none (reads player_score, lives_left, current_level, seconds_left)
 ; Registers changed : none
-; ==========================================================================
 drawhud:    push ax
             PUSHI 1                 ; "SCORE"
             PUSHI 0
@@ -712,11 +647,9 @@ drawhud:    push ax
             pop ax
             ret
 
-; ==========================================================================
 ; printcenter - prints a zero-terminated string centered on a row
 ; Parameters (pushed in this order): y (row), attribute, offset of string
 ; Registers changed : none
-; ==========================================================================
 printcenter:
             push bp
             mov bp, sp
@@ -743,12 +676,10 @@ pc_done:    mov ax, 80
             pop bp
             ret 6
 
-; ==========================================================================
 ; drawglyph - draws one big letter using full-block characters
 ; Parameters (pushed in this order): x, y, attribute, offset of glyph data,
 ;            width of the letter in pixels (each pixel is 2 cells wide)
 ; Registers changed : none
-; ==========================================================================
 drawglyph:  push bp
             mov bp, sp
             push ax
@@ -795,13 +726,11 @@ dg_skip:    add di, 4
             pop bp
             ret 10
 
-; ==========================================================================
 ; drawbigword - draws a word of big letters
 ; Parameters (pushed in this order): x, y, attribute, offset of the word
 ;            (glyph numbers ending in 0xFF), offset of the glyph shapes,
 ;            width of a letter in pixels
 ; Registers changed : none
-; ==========================================================================
 drawbigword:
             push bp
             mov bp, sp
@@ -837,11 +766,9 @@ bw_done:    pop si
             pop bp
             ret 12
 
-; ==========================================================================
 ; drawbigtitle - draws the word FROGGER in big letters
 ; Parameters (pushed in this order): x, y, attribute
 ; Registers changed : none
-; ==========================================================================
 drawbigtitle:
             push bp
             mov bp, sp
@@ -857,11 +784,9 @@ drawbigtitle:
             pop bp
             ret 6
 
-; ==========================================================================
 ; splashscreen - draws the title screen (big title, credits, instructions)
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 splashscreen:
             push ax
             call clrscr
@@ -931,11 +856,9 @@ splashscreen:
             pop ax
             ret
 
-; ==========================================================================
 ; redrawscreen - redraws the whole game screen from the variables
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 redrawscreen:
             call drawbackground
             call drawslots
@@ -944,12 +867,10 @@ redrawscreen:
             call drawfrog
             ret
 
-; ==========================================================================
 ; movelane - moves every car of one lane by one column and redraws the lane.
 ;            A car leaving one side of the screen comes back from the other.
 ; Parameters (pushed): lane number * 2 (offset into the lane tables)
 ; Registers changed : none
-; ==========================================================================
 movelane:   push bp
             mov bp, sp
             push ax
@@ -985,14 +906,12 @@ ml_store:   mov [car_col+bx], ax
             pop bp
             ret 2
 
-; ==========================================================================
 ; checkcollision - is the frog touching a car?
 ; Parameters : none (reads frog_col, frog_row, lane and car tables)
 ; Returns : AX = 1 if the frog is hit, 0 if safe
 ; Registers changed : AX
 ; Idea: the frog stands on a lane only when frog_row equals that lane's row.
 ;       The gap between frog and car column decides if they overlap.
-; ==========================================================================
 checkcollision:
             push bx
             push cx
@@ -1031,22 +950,18 @@ cc_done:    pop si
             pop bx
             ret
 
-; ==========================================================================
 ; resetfrog - puts the frog back at the start and restarts the 30 second clock
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 resetfrog:  mov word [frog_col], 38
             mov word [frog_row], 21
             mov word [seconds_left], 30
             mov word [tick_in_second], 0
             ret
 
-; ==========================================================================
 ; losealife - takes one life, sends the frog back, ends the game at 0 lives
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 losealife:  dec word [lives_left]
             call resetfrog
             cmp word [lives_left], 0
@@ -1055,11 +970,9 @@ losealife:  dec word [lives_left]
 ll_draw:    call redrawscreen
             ret
 
-; ==========================================================================
 ; levelup - all 3 slots are full: empty them and make every lane faster
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 levelup:    push cx
             push si
             xor si, si
@@ -1077,11 +990,9 @@ lu_keep:    add si, 2
             pop cx
             ret
 
-; ==========================================================================
 ; landfrog - the frog reached an empty slot: +50 and the seconds left
 ; Parameters (pushed): slot number * 2
 ; Registers changed : none
-; ==========================================================================
 landfrog:   push bp
             mov bp, sp
             push ax
@@ -1104,12 +1015,10 @@ lf_draw:    call redrawscreen
             pop bp
             ret 2
 
-; ==========================================================================
 ; findslot - which home slot is the frog fully inside?
 ; Parameters (pushed): frog column to test
 ; Returns : AX = slot number * 2 (0, 2 or 4), or -1 if it is not inside a slot
 ; Registers changed : AX
-; ==========================================================================
 findslot:   push bp
             mov bp, sp
             push bx
@@ -1134,11 +1043,9 @@ fs_done:    pop si
             pop bp
             ret 2
 
-; ==========================================================================
 ; movefrog - moves the frog one step if the new place is allowed
 ; Parameters (pushed in this order): columns to move (dx), rows to move (dy)
 ; Registers changed : none
-; ==========================================================================
 movefrog:   push bp
             mov bp, sp
             push ax
@@ -1179,11 +1086,9 @@ mf_done:    pop si
             pop bp
             ret 4
 
-; ==========================================================================
 ; handlekey - reacts to one key (scan code). Called from the keyboard ISR.
 ; Parameters (pushed): scan code
 ; Registers changed : none
-; ==========================================================================
 handlekey:  push bp
             mov bp, sp
             push ax
@@ -1221,11 +1126,9 @@ hk_done:    pop ax
             pop bp
             ret 2
 
-; ==========================================================================
 ; gametick - one clock tick of game time: moves lanes, counts seconds
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 gametick:   push ax
             push cx
             push si
@@ -1260,13 +1163,11 @@ gt_done:    pop si
             pop ax
             ret
 
-; ==========================================================================
 ; hookvectors - saves the original int 8 / int 9 vectors and installs ours
 ; Parameters : none
 ; Registers changed : none
 ; The interrupt vector table (IVT) starts at 0000:0000, 4 bytes per vector:
 ; offset first, then segment. int 8 lives at 8*4, int 9 at 9*4.
-; ==========================================================================
 hookvectors:
             push ax
             push es
@@ -1290,11 +1191,9 @@ hookvectors:
             pop ax
             ret
 
-; ==========================================================================
 ; unhookvectors - puts the original int 8 / int 9 vectors back
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 unhookvectors:
             push ax
             push es
@@ -1314,14 +1213,12 @@ unhookvectors:
             pop ax
             ret
 
-; ==========================================================================
 ; kbisr - our keyboard interrupt service routine (int 9, Part A)
 ; Normal play : reads the scan code from port 0x60, sends the end-of-interrupt
 ;               signal to the PIC and lets handlekey react (arrows / ESC).
 ; While paused: the key is passed on to the original BIOS routine so that
 ;               int 16h can read the Y / N answer.
 ; Registers changed : none (every register is saved and restored)
-; ==========================================================================
 kbisr:      push ax
             push bx
             push cx
@@ -1372,14 +1269,12 @@ kb_chain:   pop es
             pop ax
             jmp far [cs:old_kb]     ; the BIOS routine does the rest and its iret
 
-; ==========================================================================
 ; timerisr - our timer interrupt service routine (int 8, Part C)
 ; Runs 18.2 times a second. While the game is running (not paused, not over)
 ; it calls gametick: lanes move and the crossing timer counts down.
 ; Then it jumps to the original int 8 routine, which keeps the BIOS clock
 ; going and sends the end-of-interrupt signal itself.
 ; Registers changed : none (every register is saved and restored)
-; ==========================================================================
 timerisr:   push ax
             push bx
             push cx
@@ -1407,7 +1302,6 @@ tm_chain:   pop es
             pop ax
             jmp far [cs:old_timer]
 
-; ==========================================================================
 ; confirmexit - asks "Are you sure you want to exit the game?" (Part B)
 ; The game is already paused (the keyboard ISR set paused when ESC came).
 ; The answer is read with the BIOS keyboard software interrupt int 16h.
@@ -1415,7 +1309,6 @@ tm_chain:   pop es
 ;   N : the game screen comes back and the game goes on
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 confirmexit:
             push ax
             PUSHI 9                 ; black panel with a yellow frame
@@ -1460,12 +1353,10 @@ ce_no:      call flushkeys
 ce_done:    pop ax
             ret
 
-; ==========================================================================
 ; gameloop - the main program just waits; the two ISRs run the game
 ; Returns when game_state is not 0 (out of lives, or exit confirmed)
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 gameloop:
 gl_wait:    cmp word [exit_asked], 0
             jne gl_ask
@@ -1477,11 +1368,9 @@ gl_idle:    hlt                     ; sleep until the next interrupt arrives
 gl_ask:     call confirmexit
             jmp gl_wait
 
-; ==========================================================================
 ; flushkeys - throws away any keys waiting in the keyboard buffer
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 flushkeys:  push ax
 fk_again:   mov ah, 1
             int 0x16
@@ -1492,11 +1381,9 @@ fk_again:   mov ah, 1
 fk_done:    pop ax
             ret
 
-; ==========================================================================
 ; border - draws the brown and yellow hatched bars on the top and bottom row
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 border:     push ax
             PUSHI 0
             PUSHI 0
@@ -1513,11 +1400,9 @@ border:     push ax
             pop ax
             ret
 
-; ==========================================================================
 ; gameoverscreen - big, bold GAME OVER. Waits for a key.
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 gameoverscreen:
             push ax
             call clrscr
@@ -1594,11 +1479,9 @@ dp_done:    pop si
             pop bp
             ret 8
 
-; ==========================================================================
 ; drawbox - draws a double-line frame (box characters) on the screen
 ; Parameters (pushed in this order): x, y, width, height, attribute
 ; Registers changed : none
-; ==========================================================================
 drawbox:    push bp
             mov bp, sp
             push ax
@@ -1661,14 +1544,12 @@ bx_bottom:  add di, 2
             pop bp
             ret 10
 
-; ==========================================================================
 ; resultsscreen - final score and statistics with pictures, then asks what
 ;                 to do next (home screen or exit)
 ; Parameters : none
 ; Returns : AX = 1 to go back to the home screen, 0 to exit to DOS
-; Registers changed : AX
-; ==========================================================================
-resultsscreen:
+; Registers changed : AX  
+resultscreen:
             call clrscr
             call border
             PUSHI 2
@@ -1805,13 +1686,11 @@ rs_onlyexit:
             xor ax, ax
             ret
 
-; ==========================================================================
 ; endscreen - after the game: GAME OVER (only if the lives ran out), then the
 ;             results with the final score
 ; Parameters : none
 ; Returns : AX = 1 to play again, 0 to exit
 ; Registers changed : AX
-; ==========================================================================
 endscreen:  mov ax, [player_score]  ; remember the best score
             cmp ax, [best_score]
             jbe es_show
@@ -1819,14 +1698,13 @@ endscreen:  mov ax, [player_score]  ; remember the best score
 es_show:    cmp word [game_state], 1
             jne es_results
             call gameoverscreen     ; out of lives: show GAME OVER first
-es_results: call resultsscreen
+es_results:
+            call resultscreen
             ret
 
-; ==========================================================================
 ; runprogram - intro, game, end screens; repeats if the player asks
 ; Parameters : none
 ; Registers changed : AX
-; ==========================================================================
 runprogram:
 rp_again:   call initgame
             call splashscreen
@@ -1844,23 +1722,19 @@ rp_again:   call initgame
             je rp_again
             ret
 
-; ==========================================================================
 ; waitkey - waits for any key press (BIOS keyboard service)
 ;           Phase I only: Phase III replaces this with our own int 9 hook
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 waitkey:    push ax
             xor ah, ah              ; service 0 - get keystroke
             int 0x16
             pop ax
             ret
 
-; ==========================================================================
 ; restorescreen - clears the screen and puts the cursor back at top left
 ; Parameters : none
 ; Registers changed : none
-; ==========================================================================
 restorescreen:
             push ax
             push bx
@@ -1875,11 +1749,9 @@ restorescreen:
             pop ax
             ret
 
-; ==========================================================================
 ; exitprogram - gives control back to DOS (does not return)
 ; Parameters : none
 ; Registers changed : AX (program ends here)
-; ==========================================================================
 exitprogram:
             mov ax, 0x4c00
             int 0x21
