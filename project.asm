@@ -1,16 +1,43 @@
+; FROGGER  -  COAL Project    PHASE III: Interrupts + GRAPHICS MODE
+; Fall 2026  |  8088 Assembly  |  NASM  |  runs in DOSBox as a .COM file
+; Build:  nasm frogger.asm -f bin -o frogger.com
+; Run:    frogger.com   (intro screen, press a key, then play)
+; Keys:   arrow keys move the frog,  ESC asks "Are you sure?"  (Y / N)
 
 [org 0x0100]
         jmp start
 
 ; constants 
-HUD_COLOR            equ 0x1F            ; white on blue
-HUD_NUMBER_COLOR     equ 0x1E            ; yellow on blue
-HOME_COLOR           equ 0x1F            ; white on blue (the river)
-SAFE_COLOR           equ 0x5F            ; white on purple
-ROAD_CELL            equ 0x08FA          ; road: dark grey dot on black
-HEART_CELL           equ 0x1C03          ; red heart on blue (HUD)
-LANE_COUNT           equ 6               ; total car lanes
-CARS_PER_LANE        equ 4               ; cars in each lane
+BUFSEG               equ 0x3000      ; hidden screen (64000 bytes, free memory)
+SCREENSEG            equ 0xA000      ; real video memory of mode 13h
+
+; colour numbers of the standard VGA palette
+BLACK                equ 0
+BLUE                 equ 1
+GREEN                equ 2
+CYAN                 equ 3
+RED                  equ 4
+PURPLE               equ 5
+BROWN                equ 6
+GREY                 equ 7
+DARKGREY             equ 8
+LIGHTBLUE            equ 9
+LIGHTGREEN           equ 10
+LIGHTCYAN            equ 11
+LIGHTRED             equ 12
+PINK                 equ 13
+YELLOW               equ 14
+WHITE                equ 15
+
+HUD_COLOR            equ WHITE
+HUD_NUMBER_COLOR     equ YELLOW
+HOME_COLOR           equ WHITE
+SAFE_COLOR           equ WHITE
+ROAD_COLOR           equ DARKGREY
+LANE_COUNT           equ 6
+CARS_PER_LANE        equ 4
+SLOT_COUNT           equ 3
+CAR_BYTES            equ 336         ; one car picture: 24 x 14 pixels
 
 ; The 8088 cannot push an immediate value, so this macro does
 ; "mov ax, value" + "push ax". The function using it must save AX.
@@ -23,16 +50,17 @@ CARS_PER_LANE        equ 4               ; cars in each lane
 player_score:      dw 0
 lives_left:      dw 3
 seconds_left:   dw 30               ; seconds left for this crossing
-frog_col:      dw 38               ; frog left column (frog is 4 wide)
-frog_row:      dw 21               ; frog top text row (frog is 2 tall)
+frog_col:      dw 38               ; frog left column (frog is 4 cells = 16 pixels wide)
+frog_row:      dw 21               ; frog top cell row (frog is 2 rows = 16 pixels tall)
 current_level: dw 1                ; goes up every time all 3 slots are filled
 game_state:    dw 0                ; 0 = playing, 1 = out of lives, 2 = player confirmed exit
 paused:        dw 0                ; 1 = game is paused (ESC pressed), the timer stops
 exit_asked:    dw 0                ; 1 = ESC was pressed, the Y / N question is due
+dirty:         dw 0                ; 1 = the hidden screen changed and must be shown
 old_kb:        dw 0, 0             ; original int 9 vector  (offset, segment)
 old_timer:     dw 0, 0             ; original int 8 vector  (offset, segment)
 tick_in_second: dw 0               ; ticks counted towards one second (18 ticks)
-slot_col:      dw 12, 36, 60       ; left column of each home slot
+slot_col:      dw 12, 36, 60       ; left cell column of each home slot
 slot_filled:   dw 0, 0, 0          ; 1 when that slot already holds a frog
 frogs_home:    dw 0                ; frogs that reached home in this game
 best_score:    dw 0                ; best score since the program started
@@ -42,21 +70,13 @@ score_label:   db 'SCORE', 0
 lives_label:   db 'LIVES', 0
 time_label:    db 'TIME', 0
 title_text:   db 'FROGGER', 0
-; car sprites: 6 characters for the top row, then 6 for the bottom row.
-; 0xDB full block, 0xDC lower half, 0xDF upper half (wheel arch),
-; 0xB1 hatch (window), 0xDD / 0xDE = half block for the nose
-car_facing_right:   db 0x20,0xDC,0xB1,0xB1,0xDC,0x20, 0xDB,0xDF,0xDB,0xDB,0xDF,0xDD
-car_facing_left:    db 0x20,0xDC,0xB1,0xB1,0xDC,0x20, 0xDE,0xDF,0xDB,0xDB,0xDF,0xDB
-; frog picture: 4 cells wide, 2 rows tall. Each word = colour (high byte) and
-; character (low byte), so every cell has its own colours.
-; 0xDB full block, 0xDC lower half, 0xDF upper half, 0xFE small square (eye).
-frog_cells: dw 0x0ADB, 0x0FFE, 0x0FFE, 0x0ADB   ; top row:    green arms, white eyes on black
-            dw 0x02DC, 0x0ADF, 0x0ADF, 0x02DC   ; bottom row: dark green feet, bright green chin
 footer_text: db 'ARROW KEYS : MOVE      |      ESC : PAUSE / QUIT', 0
 level_label: db 'LEVEL', 0
+word_game:  db 'GAME', 0
+word_over:  db 'OVER', 0
 over_line1: db 'THE CARS WON THIS TIME!', 0
 over_press: db 'PRESS ANY KEY', 0
-res_title:  db 'F I N A L   R E S U L T S', 0
+res_title:  db 'FINAL RESULTS', 0
 res_score:  db 'FINAL SCORE', 0
 res_level:  db 'LEVEL REACHED', 0
 res_frogs:  db 'FROGS HOME', 0
@@ -67,58 +87,15 @@ btn_home1:  db 'BACK TO', 0
 btn_home2:  db 'HOME SCREEN', 0
 btn_exit1:  db 'EXIT TO', 0
 btn_exit2:  db 'DOS', 0
-
-;pictures for the results screen 
-; Each picture is a list of text rows ending with an empty row. The block
-; characters are 0xDB (full), 0xDF (upper half) and 0xDC (lower half).
-; trophy (11 wide, 7 tall)
-pic_trophy:  db 0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0      ; ###########
-             db 0xDB,0x20,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0x20,0xDB,0      ; #.#######.#
-             db 0xDB,0x20,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0x20,0xDB,0      ; #.#######.#
-             db 0x20,0xDF,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDF,0x20,0      ; .^#######^.
-             db 0x20,0x20,0x20,0xDF,0xDB,0xDB,0xDB,0xDF,0x20,0x20,0x20,0      ; ...^###^...
-             db 0x20,0x20,0x20,0x20,0xDB,0xDB,0xDB,0x20,0x20,0x20,0x20,0      ; ....###....
-             db 0x20,0x20,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0x20,0x20,0      ; ..#######..
-            db 0                        ; empty line = end of picture
-; frog (11 wide, 6 tall)
-pic_frog:    db 0x20,0x20,0xDB,0xDB,0x20,0x20,0x20,0xDB,0xDB,0x20,0x20,0      ; ..##...##..
-             db 0x20,0xDB,0x6F,0x6F,0xDB,0xDB,0xDB,0x6F,0x6F,0xDB,0x20,0      ; .#oo###oo#.
-             db 0x20,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0x20,0      ; .#########.
-             db 0x20,0x20,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0x20,0x20,0      ; ..#######..
-             db 0x20,0xDB,0xDB,0x20,0xDB,0xDB,0xDB,0x20,0xDB,0xDB,0x20,0      ; .##.###.##.
-             db 0xDB,0xDB,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0xDB,0xDB,0      ; ##.......##
-            db 0                        ; empty line = end of picture
 home_label:  db 'H O M E', 0
 safe_label:  db 'S A F E   Z O N E', 0
 
-; splash screen data
-; Big letters: each glyph is 5 rows, one byte per row. The left-most pixel
-; is bit 7. Every pixel is drawn 2 columns wide. A word is a list of glyph
-; numbers that ends with 0xFF.
-big_letter_shapes:     db 0xE0,0x80,0xC0,0x80,0x80     ; glyph 0 = F
-            db 0xC0,0xA0,0xC0,0xA0,0xA0     ; glyph 1 = R
-            db 0xE0,0xA0,0xA0,0xA0,0xE0     ; glyph 2 = O
-            db 0xE0,0x80,0xA0,0xA0,0xE0     ; glyph 3 = G
-            db 0xE0,0x80,0xC0,0x80,0xE0     ; glyph 4 = E
-title_letter_order:   db 0, 1, 2, 3, 3, 4, 1, 0xFF      ; F R O G G E R
-
-; wider letters (4 pixels) for the GAME OVER screen
-over_letter_shapes:     db 0x70,0x80,0xB0,0x90,0x70     ; glyph 0 = G
-            db 0x60,0x90,0xF0,0x90,0x90     ; glyph 1 = A
-            db 0x90,0xF0,0xF0,0x90,0x90     ; glyph 2 = M
-            db 0xF0,0x80,0xE0,0x80,0xF0     ; glyph 3 = E
-            db 0x60,0x90,0x90,0x90,0x60     ; glyph 4 = O
-            db 0x90,0x90,0x90,0x60,0x60     ; glyph 5 = V
-            db 0xE0,0x90,0xE0,0xA0,0x90     ; glyph 6 = R
-word_game:  db 0, 1, 2, 3, 0xFF             ; G A M E
-word_over:  db 4, 5, 3, 6, 0xFF             ; O V E R
-SPLASH_GREEN         equ 0x0A            ; light green on black
-SPLASH_YELLOW        equ 0x0E            ; yellow on black
-SPLASH_BLUE          equ 0x09            ; light blue on black
-SPLASH_WHITE         equ 0x0F            ; bright white on black
-SPLASH_BROWN         equ 0x06            ; brown on black
-
 ; text shown on the splash screen
+SPLASH_GREEN         equ LIGHTGREEN
+SPLASH_YELLOW        equ YELLOW
+SPLASH_BLUE          equ LIGHTCYAN
+SPLASH_WHITE         equ WHITE
+SPLASH_BROWN         equ BROWN
 splash_subtitle:       db '~  COAL PROJECT  ~', 0
 splash_help_header:       db '----------  HOW TO PLAY  ----------', 0
 splash_help_arrows:       db 'ARROW KEYS : MOVE THE FROG', 0
@@ -133,29 +110,169 @@ sure_text:  db 'ARE YOU SURE YOU WANT TO EXIT THE GAME?', 0
 sure_keys:  db '[ Y ]  YES            [ N ]  NO', 0
 res_exit_only: db 'PRESS ANY KEY TO EXIT TO DOS', 0
 
-; rectangle tables (data driven)
-; each entry: top row, left col, height, width, cell (attribute<<8 | char)
-background_table:    dw 0,  0, 1, 80, 0x1F20     ; HUD bar (white on blue)
-            dw 1,  0, 4, 80, 0x197E     ; river (waves on blue)
-            dw 5,  0, 6, 80, ROAD_CELL  ; upper road (3 lanes)
-            dw 11, 0, 4, 80, 0x5020     ; median (solid purple)
-            dw 15, 0, 6, 80, ROAD_CELL  ; lower road (3 lanes)
-            dw 21, 0, 3, 80, 0x5020     ; start strip (solid purple)
-            dw 24, 0, 1, 80, 0x0720     ; footer bar (black)
+; ------------------------------ our own font ------------------------------
+; Every letter is 5 pixels wide and 7 rows tall. One byte = one row, the
+; left-most pixel is bit 7. font_keys lists the letters in the same order as
+; the glyph rows in font_data. Small letters are drawn with the capital shapes.
+font_keys:    db ' ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:|/!?[]~-.=+', 0
+font_data:
+            db 0x00,0x00,0x00,0x00,0x00,0x00,0x00       ; space
+            db 0x70,0x88,0x88,0xF8,0x88,0x88,0x88       ; A
+            db 0xF0,0x88,0x88,0xF0,0x88,0x88,0xF0       ; B
+            db 0x70,0x88,0x80,0x80,0x80,0x88,0x70       ; C
+            db 0xF0,0x88,0x88,0x88,0x88,0x88,0xF0       ; D
+            db 0xF8,0x80,0x80,0xF0,0x80,0x80,0xF8       ; E
+            db 0xF8,0x80,0x80,0xF0,0x80,0x80,0x80       ; F
+            db 0x70,0x88,0x80,0xB8,0x88,0x88,0x70       ; G
+            db 0x88,0x88,0x88,0xF8,0x88,0x88,0x88       ; H
+            db 0x70,0x20,0x20,0x20,0x20,0x20,0x70       ; I
+            db 0x38,0x10,0x10,0x10,0x10,0x90,0x60       ; J
+            db 0x88,0x90,0xA0,0xC0,0xA0,0x90,0x88       ; K
+            db 0x80,0x80,0x80,0x80,0x80,0x80,0xF8       ; L
+            db 0x88,0xD8,0xA8,0xA8,0x88,0x88,0x88       ; M
+            db 0x88,0xC8,0xA8,0x98,0x88,0x88,0x88       ; N
+            db 0x70,0x88,0x88,0x88,0x88,0x88,0x70       ; O
+            db 0xF0,0x88,0x88,0xF0,0x80,0x80,0x80       ; P
+            db 0x70,0x88,0x88,0x88,0xA8,0x90,0x68       ; Q
+            db 0xF0,0x88,0x88,0xF0,0xA0,0x90,0x88       ; R
+            db 0x78,0x80,0x80,0x70,0x08,0x08,0xF0       ; S
+            db 0xF8,0x20,0x20,0x20,0x20,0x20,0x20       ; T
+            db 0x88,0x88,0x88,0x88,0x88,0x88,0x70       ; U
+            db 0x88,0x88,0x88,0x88,0x88,0x50,0x20       ; V
+            db 0x88,0x88,0x88,0xA8,0xA8,0xD8,0x88       ; W
+            db 0x88,0x88,0x50,0x20,0x50,0x88,0x88       ; X
+            db 0x88,0x88,0x50,0x20,0x20,0x20,0x20       ; Y
+            db 0xF8,0x08,0x10,0x20,0x40,0x80,0xF8       ; Z
+            db 0x70,0x88,0x98,0xA8,0xC8,0x88,0x70       ; 0
+            db 0x20,0x60,0x20,0x20,0x20,0x20,0x70       ; 1
+            db 0x70,0x88,0x08,0x10,0x20,0x40,0xF8       ; 2
+            db 0xF8,0x10,0x20,0x10,0x08,0x88,0x70       ; 3
+            db 0x10,0x30,0x50,0x90,0xF8,0x10,0x10       ; 4
+            db 0xF8,0x80,0xF0,0x08,0x08,0x88,0x70       ; 5
+            db 0x30,0x40,0x80,0xF0,0x88,0x88,0x70       ; 6
+            db 0xF8,0x08,0x10,0x20,0x40,0x40,0x40       ; 7
+            db 0x70,0x88,0x88,0x70,0x88,0x88,0x70       ; 8
+            db 0x70,0x88,0x88,0x78,0x08,0x10,0x60       ; 9
+            db 0x00,0x20,0x20,0x00,0x20,0x20,0x00       ; :
+            db 0x20,0x20,0x20,0x20,0x20,0x20,0x20       ; |
+            db 0x08,0x08,0x10,0x20,0x40,0x80,0x80       ; /
+            db 0x20,0x20,0x20,0x20,0x20,0x00,0x20       ; !
+            db 0x70,0x88,0x08,0x10,0x20,0x00,0x20       ; ?
+            db 0x70,0x40,0x40,0x40,0x40,0x40,0x70       ; [
+            db 0x70,0x10,0x10,0x10,0x10,0x10,0x70       ; ]
+            db 0x00,0x00,0x68,0xB0,0x00,0x00,0x00       ; ~
+            db 0x00,0x00,0x00,0xF8,0x00,0x00,0x00       ; -
+            db 0x00,0x00,0x00,0x00,0x00,0x60,0x60       ; .
+            db 0x00,0x00,0xF8,0x00,0xF8,0x00,0x00       ; =
+            db 0x00,0x20,0x20,0xF8,0x20,0x20,0x00       ; +
+
+;pictures 
+; A picture is written as text: one character = one pixel.
+;   .  see-through     X  the colour given when the picture is built
+;   0-9 A-F  the VGA colour number in hexadecimal (A = bright green, F = white)
+; The function buildsprite turns these characters into colour bytes once at
+; the start, so the drawing functions can copy them quickly.
+; car, 24 x 14 pixels (8 = road grey, so the car is a full rectangle)
+car_art_right:db '888888888888888888888888'
+              db '888888800000000008888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '800000000000000000000008'
+              db '0XXXXXXXXXXXXXXXXXXXXXX0'
+              db '044XXXXXXXXXXXXXXXXXXEE0'
+              db '044XXXXXXXXXXXXXXXXXXEE0'
+              db '0XX000000XXXXXX000000XX0'
+              db '000007700000000007700000'
+              db '888007700888888007700888'
+              db '888007700888888007700888'
+              db '888800008888888800008888'
+			  
+car_art_left: db '888888888888888888888888'
+              db '888888800000000008888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '8888880BBBBXXBBBB0888888'
+              db '800000000000000000000008'
+              db '0XXXXXXXXXXXXXXXXXXXXXX0'
+              db '0EEXXXXXXXXXXXXXXXXXX440'
+              db '0EEXXXXXXXXXXXXXXXXXX440'
+              db '0XX000000XXXXXX000000XX0'
+              db '000007700000000007700000'
+              db '888007700888888007700888'
+              db '888007700888888007700888'
+              db '888800008888888800008888'
+			  
+; frog, 16 x 16 pixels
+frog_art:     db '...FFF....FFF...'
+              db '...F0F....F0F...'
+              db '222FFF.22.FFF222'
+              db '222A.AAAAAA.A222'
+              db '222.2AAAAAA2.222'
+              db '2222AAAA2AAA2222'
+              db '2222AAAAAAAA2222'
+              db '...AA2AAAAAAA...'
+              db '..2AAAAAAA2AA2..'
+              db '..2AAAAAAAAAA2..'
+              db '222AAAAAAAAAA222'
+              db '2222AAA2AAAA2222'
+              db '2222AAAAAAAA2222'
+              db '22222AAAAAA22222'
+              db '2222.2AAAA2.2222'
+              db '2222...22...2222'
+			  
+; heart, 7 x 6 pixels
+heart_art:    db '.XX.XX.'
+              db 'XXXXXXX'
+              db 'XXXXXXX'
+              db '.XXXXX.'
+              db '..XXX..'
+              db '...X...'
+; trophy, 12 x 14 pixels
+trophy_art:   db 'EEEEEEEEEEEE'
+              db 'E.EEEEEEEE.E'
+              db 'E.EFEEEEEE.E'
+              db 'E.EFEEEEEE.E'
+              db '.EEEEEEEEEE.'
+              db '..EEEEEEEE..'
+              db '....EEEE....'
+              db '.....EE.....'
+              db '.....EE.....'
+              db '....6666....'
+              db '...666666...'
+              db '...600006...'
+              db '...666666...'
+              db '............'
+
+; the ready-to-draw colour bytes are made at the start of the program
+car_gfx:      times 6 * CAR_BYTES db 0      ; one coloured car per lane
+frog_gfx:     times 256 db 0
+heart_red:    times 42 db 0
+heart_grey:   times 42 db 0
+trophy_gfx:   times 168 db 0
+
+; ---------------------- rectangle table (data driven) ---------------------
+; each entry: top cell row, left cell col, height, width, colour
+background_table:    dw 0,  0, 1, 80, BLUE         ; HUD bar
+            dw 1,  0, 4, 80, LIGHTBLUE   ; river
+            dw 5,  0, 6, 80, ROAD_COLOR  ; upper road (3 lanes)
+            dw 11, 0, 4, 80, PURPLE      ; median (safe zone)
+            dw 15, 0, 6, 80, ROAD_COLOR  ; lower road (3 lanes)
+            dw 21, 0, 3, 80, PURPLE      ; start strip
+            dw 24, 0, 1, 80, BLACK       ; footer bar
 background_table_end:
 BACKGROUND_COUNT     equ (background_table_end - background_table) / 10
 
-slot_table:  dw 3, 12, 2, 8, 0x2AB0      ; home slot 1 (green lily pad)
-            dw 3, 36, 2, 8, 0x2AB0      ; home slot 2
-            dw 3, 60, 2, 8, 0x2AB0      ; home slot 3
-slot_table_end:
-SLOT_COUNT           equ (slot_table_end - slot_table) / 10
+; small decorations, in pixels
+wave_table:  dw 12, 0, 28, 10, 36, 0      ; river waves: y, first x
+edge_y:      dw 40, 87, 120, 167          ; white lines at the edge of the roads
+dash_y:      dw 55, 71, 135, 151          ; yellow dashes between the lanes
 
-; lane tables
+; ------------------------------ lane tables -------------------------------
 ; one word per lane, lane 0 = nearest home
-lane_row:    dw 5, 7, 9, 15, 17, 19          ; top text row of each lane
+lane_row:    dw 5, 7, 9, 15, 17, 19          ; top cell row of each lane
 lane_direction:    dw 1, -1, 1, -1, 1, -1          ; +1 right, -1 left (neighbours differ)
-lane_color:   dw 0x0C, 0x0E, 0x0B, 0x0D, 0x0F, 0x09   ; car colour per lane
+lane_color:   dw LIGHTRED, YELLOW, LIGHTCYAN, PINK, WHITE, LIGHTBLUE   ; car colour per lane
 lane_speed:  dw 2, 3, 4, 5, 6, 7             ; starting delay: ticks per move
                                             ; smaller = faster, so lane 0 is fastest
 lane_delay:  dw 0, 0, 0, 0, 0, 0             ; current delay (shrinks as levels go up)
@@ -189,21 +306,22 @@ initgame:   push ax
             mov word [exit_asked], 0
             mov word [frogs_home], 0
             mov word [tick_in_second], 0
+            mov word [dirty], 0
             cld
-            mov si, car_start_col   ; cars go back to their start columns
+            mov si, car_start_col
             mov di, car_col
             mov cx, CAR_TOTAL
             rep movsw
-            mov si, lane_speed      ; copy the starting delays
+            mov si, lane_speed
             mov di, lane_delay
             mov cx, LANE_COUNT
             rep movsw
-            xor ax, ax              ; clear the lane wait counters
+            xor ax, ax
             mov di, lane_wait
             mov cx, LANE_COUNT
             rep stosw
-            mov di, slot_filled     ; all home slots empty
-            mov cx, SLOT_COUNT
+            mov di, slot_filled
+            mov cx, 3
             rep stosw
             pop di
             pop si
@@ -211,18 +329,152 @@ initgame:   push ax
             pop ax
             ret
 
-; clrscr - clears the whole screen (space, normal attribute)
+; buildsprite - turns a picture written with characters into colour bytes
+; Parameters (pushed in this order): offset of the picture text, offset of the
+;            place for the colour bytes, number of pixels, colour for 'X'
+; Registers changed : none (ES is saved and restored)
+buildsprite:
+            push bp
+            mov bp, sp
+            push ax
+            push cx
+            push si
+            push di
+            push es
+            mov ax, ds
+            mov es, ax              ; we store into our own data
+            mov si, [bp+10]
+            mov di, [bp+8]
+            mov cx, [bp+6]
+            cld
+bs_next:    lodsb
+            cmp al, '.'
+            jne bs_notgap
+            mov al, 0xFF            ; 0xFF = see-through pixel
+            jmp bs_put
+bs_notgap:  cmp al, 'X'
+            jne bs_hex
+            mov al, [bp+4]          ; the colour chosen by the caller
+            jmp bs_put
+bs_hex:     sub al, '0'
+            cmp al, 9
+            jbe bs_put
+            sub al, 7               ; 'A' - '0' - 7 = 10
+bs_put:     stosb
+            loop bs_next
+            pop es
+            pop di
+            pop si
+            pop cx
+            pop ax
+            pop bp
+            ret 8
+
+; buildgraphics - makes all pictures: a coloured car for every lane (its
+;                 direction and colour come from the lane tables), the frog,
+;                 the red and grey hearts and the trophy
+; Parameters : none
+; Registers changed : none
+buildgraphics:
+            push ax
+            push bx
+            push cx
+            push dx
+            push si
+            xor si, si              ; si = lane * 2
+            mov cx, LANE_COUNT
+bg_car:     mov ax, car_art_right
+            cmp word [lane_direction+si], 1
+            je bg_dir
+            mov ax, car_art_left
+bg_dir:     push ax                 ; picture text
+            mov ax, si
+            shr ax, 1
+            mov bx, CAR_BYTES
+            mul bx
+            add ax, car_gfx
+            push ax                 ; where the colour bytes go
+            PUSHI CAR_BYTES
+            push word [lane_color+si]
+            call buildsprite
+            add si, 2
+            loop bg_car
+            PUSHI frog_art
+            PUSHI frog_gfx
+            PUSHI 256
+            PUSHI 0
+            call buildsprite
+            PUSHI heart_art
+            PUSHI heart_red
+            PUSHI 42
+            PUSHI LIGHTRED
+            call buildsprite
+            PUSHI heart_art
+            PUSHI heart_grey
+            PUSHI 42
+            PUSHI DARKGREY
+            call buildsprite
+            PUSHI trophy_art
+            PUSHI trophy_gfx
+            PUSHI 168
+            PUSHI 0
+            call buildsprite
+            pop si
+            pop dx
+            pop cx
+            pop bx
+            pop ax
+            ret
+
+; setgraphicsmode - switches the video card to mode 13h (320 x 200, 256 colours)
+; Parameters : none
+; Registers changed : none
+setgraphicsmode:
+            push ax
+            mov ax, 0x0013
+            int 0x10
+            pop ax
+            ret
+
+; present - copies the hidden screen to the real video memory (0xA000)
+; Parameters : none
+; Registers changed : none (DS and ES are saved and restored)
+present:    push ax
+            push cx
+            push si
+            push di
+            push ds
+            push es
+            mov ax, BUFSEG
+            mov ds, ax
+            mov ax, SCREENSEG
+            mov es, ax
+            xor si, si
+            xor di, di
+            mov cx, 32000           ; 64000 bytes = 32000 words
+            cld
+            rep movsw
+            pop es
+            pop ds
+            pop di
+            pop si
+            pop cx
+            pop ax
+            mov word [dirty], 0
+            ret
+
+; clrscr - clears the hidden screen to black
 ; Parameters : none
 ; Registers changed : none (ES, AX, CX, DI saved and restored)
 clrscr:     push es
             push ax
             push cx
             push di
-            mov ax, 0xb800
-            mov es, ax              ; point es to video memory
-            xor di, di              ; start at top left
-            mov ax, 0x0720          ; space, light grey on black
-            mov cx, 2000            ; 80*25 screen cells
+            mov ax, BUFSEG
+            mov es, ax
+            xor di, di
+            xor ax, ax
+            mov cx, 32000
             cld
             rep stosw
             pop di
@@ -231,10 +483,11 @@ clrscr:     push es
             pop es
             ret
 
-; fillrect - fills a rectangle of screen cells with one char+attribute word
-; Parameters (pushed in this order): top row, left col, height, width, cell
+; fillpx - fills a rectangle of pixels with one colour
+; Parameters (pushed in this order): x, y, width, height, colour
+;            (in pixels, height must not be 0)
 ; Registers changed : none
-fillrect:   push bp
+fillpx:     push bp
             mov bp, sp
             push ax
             push bx
@@ -242,27 +495,61 @@ fillrect:   push bp
             push dx
             push di
             push es
-            mov ax, 0xb800
+            mov ax, BUFSEG
             mov es, ax
-            mov al, 80
-            mul byte [bp+12]        ; ax = top * 80
-            add ax, [bp+10]         ; add left column
-            shl ax, 1               ; cells are 2 bytes
-            mov bx, ax              ; bx = byte offset of current row start
-            mov dx, [bp+8]          ; dx = rows left to fill
-            mov ax, [bp+4]          ; ax = cell to store
+            mov ax, [bp+10]         ; y
+            mov bx, 320
+            mul bx                  ; ax = y * 320
+            add ax, [bp+12]         ; + x
+            mov di, ax
+            mov al, [bp+4]
+            mov ah, al              ; the colour in both halves of AX
+            mov dx, [bp+6]          ; dx = rows left
             cld
-fr_row:     mov di, bx
-            mov cx, [bp+6]          ; width in cells
-            rep stosw
-            add bx, 160             ; next screen row (80 cells * 2 bytes)
+fp_row:     mov cx, [bp+8]
+            shr cx, 1
+            rep stosw               ; two pixels at a time
+            jnc fp_next             ; odd width: one pixel is left
+            stosb
+fp_next:    add di, 320
+            sub di, [bp+8]          ; back to the start of the next row
             dec dx
-            jnz fr_row
+            jnz fp_row
             pop es
             pop di
             pop dx
             pop cx
             pop bx
+            pop ax
+            pop bp
+            ret 10
+
+; fillrect - fills a rectangle given in cells (1 cell = 4 x 8 pixels)
+; Parameters (pushed in this order): top row, left col, height, width, colour
+; Registers changed : none
+fillrect:   push bp
+            mov bp, sp
+            push ax
+            mov ax, [bp+10]
+            shl ax, 1
+            shl ax, 1
+            push ax                 ; x = col * 4
+            mov ax, [bp+12]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            push ax                 ; y = row * 8
+            mov ax, [bp+6]
+            shl ax, 1
+            shl ax, 1
+            push ax                 ; width * 4
+            mov ax, [bp+8]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            push ax                 ; height * 8
+            push word [bp+4]
+            call fillpx
             pop ax
             pop bp
             ret 10
@@ -274,55 +561,285 @@ drawrects:  push bp
             mov bp, sp
             push bx
             push cx
-            mov bx, [bp+6]          ; bx = table address
-            mov cx, [bp+4]          ; cx = number of entries
-dr_next:    push word [bx]          ; top
-            push word [bx+2]        ; left
-            push word [bx+4]        ; height
-            push word [bx+6]        ; width
-            push word [bx+8]        ; cell
+            mov bx, [bp+6]
+            mov cx, [bp+4]
+dr_next:    push word [bx]
+            push word [bx+2]
+            push word [bx+4]
+            push word [bx+6]
+            push word [bx+8]
             call fillrect
-            add bx, 10              ; next table entry (5 words)
+            add bx, 10
             loop dr_next
             pop cx
             pop bx
             pop bp
             ret 4
 
-; printstr - prints a zero-terminated string at a screen position
-; Parameters (pushed in this order): x (column), y (row), attribute,
-;            offset of string
+; outline - draws the 1 pixel frame of a rectangle
+; Parameters (pushed in this order): x, y, width, height, colour (in pixels)
 ; Registers changed : none
-printstr:   push bp
+outline:    push bp
             mov bp, sp
             push ax
+            push word [bp+12]       ; top line
+            push word [bp+10]
+            push word [bp+8]
+            PUSHI 1
+            push word [bp+4]
+            call fillpx
+            push word [bp+12]       ; bottom line
+            mov ax, [bp+10]
+            add ax, [bp+6]
+            dec ax
+            push ax
+            push word [bp+8]
+            PUSHI 1
+            push word [bp+4]
+            call fillpx
+            push word [bp+12]       ; left line
+            push word [bp+10]
+            PUSHI 1
+            push word [bp+6]
+            push word [bp+4]
+            call fillpx
+            mov ax, [bp+12]         ; right line
+            add ax, [bp+8]
+            dec ax
+            push ax
+            push word [bp+10]
+            PUSHI 1
+            push word [bp+6]
+            push word [bp+4]
+            call fillpx
+            pop ax
+            pop bp
+            ret 10
+
+; drawbox - draws a double-line frame (two outlines, 3 pixels apart)
+; Parameters (pushed in this order): x, y, width, height (all in cells),
+;            colour
+; Registers changed : none
+drawbox:    push bp
+            mov bp, sp
+            push ax
+            push bx
+            push cx
+            push dx
+            mov ax, [bp+12]
+            shl ax, 1
+            shl ax, 1
+            mov bx, ax              ; bx = x in pixels
+            mov ax, [bp+10]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            mov cx, ax              ; cx = y in pixels
+            mov ax, [bp+8]
+            shl ax, 1
+            shl ax, 1
+            mov dx, ax              ; dx = width in pixels
+            mov ax, [bp+6]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1               ; ax = height in pixels
+            push bx
+            push cx
+            push dx
+            push ax
+            push word [bp+4]
+            call outline            ; outer frame
+            add bx, 3
+            add cx, 3
+            sub dx, 6
+            sub ax, 6
+            push bx
+            push cx
+            push dx
+            push ax
+            push word [bp+4]
+            call outline            ; inner frame
+            pop dx
+            pop cx
+            pop bx
+            pop ax
+            pop bp
+            ret 10
+
+; drawchar - draws one letter of the 5x7 font, any size
+; Parameters (pushed in this order): x, y (pixels), colour, scale
+;            (1 = normal, 2 = double size ...), the character
+; Registers changed : none
+drawchar:   push bp
+            mov bp, sp
+            push ax
+            push bx
+            push cx
+            push dx
             push si
             push di
             push es
-            mov ax, 0xb800
-            mov es, ax
-            mov al, 80
-            mul byte [bp+8]         ; ax = y * 80
-            add ax, [bp+10]         ; add x
+            mov al, [bp+4]
+            cmp al, 'a'
+            jb dch_find
+            cmp al, 'z'
+            ja dch_find
+            sub al, 32              ; small letter: use the capital shape
+dch_find:   xor bx, bx              ; bx = number of the glyph
+dch_scan:   mov ah, [font_keys+bx]
+            test ah, ah
+            jz dch_unknown
+            cmp ah, al
+            je dch_found
+            inc bx
+            jmp dch_scan
+dch_unknown: xor bx, bx             ; unknown character = space
+dch_found:  mov ax, bx
             shl ax, 1
-            mov di, ax              ; di = screen offset
-            mov si, [bp+4]          ; si = string
-            mov ah, [bp+6]          ; ah = attribute
+            shl ax, 1
+            shl ax, 1
+            sub ax, bx              ; ax = glyph number * 7
+            add ax, font_data
+            mov si, ax              ; si = the 7 rows of this letter
+            mov ax, BUFSEG
+            mov es, ax
+            mov ax, [bp+10]
+            mov bx, 320
+            mul bx
+            add ax, [bp+12]
+            mov di, ax              ; di = first pixel of the letter
+            mov al, [bp+8]          ; al = colour
             cld
-ps_next:    lodsb                   ; al = next character
-            test al, al             ; zero marks the end
-            jz ps_done
-            stosw                   ; write char + attribute
-            jmp ps_next
-ps_done:    pop es
+            mov dh, 7               ; 7 rows
+dch_row:    mov bl, [si]
+            inc si
+            mov ah, [bp+6]          ; every row is drawn "scale" times
+dch_rep:    mov dl, bl
+            push di
+            mov bh, 5               ; 5 pixels per row
+dch_col:    shl dl, 1               ; next pixel of the row goes into the carry
+            jnc dch_gap
+            mov cx, [bp+6]
+            rep stosb               ; a pixel is "scale" bytes wide
+            jmp dch_next
+dch_gap:    add di, [bp+6]
+dch_next:   dec bh
+            jnz dch_col
+            pop di
+            add di, 320             ; next screen line
+            dec ah
+            jnz dch_rep
+            dec dh
+            jnz dch_row
+            pop es
             pop di
             pop si
+            pop dx
+            pop cx
+            pop bx
             pop ax
             pop bp
-            ret 8
+            ret 10
 
-; printnum - prints a decimal number with leading zeros (fixed width)
-; Parameters (pushed in this order): x, y, attribute, number, width
+; drawtext - draws a zero-terminated string with the font
+; Parameters (pushed in this order): x, y (pixels), colour, scale,
+;            offset of the string
+; Registers changed : none
+drawtext:   push bp
+            mov bp, sp
+            push ax
+            push bx
+            push dx
+            push si
+            mov si, [bp+4]
+            mov dx, [bp+12]         ; dx = x of the next letter
+            mov ax, [bp+6]
+            shl ax, 1
+            mov bx, ax
+            shl ax, 1
+            add bx, ax              ; bx = 6 * scale (5 pixels + 1 gap)
+dt_next:    mov al, [si]
+            test al, al
+            jz dt_done
+            push dx
+            push word [bp+10]
+            push word [bp+8]
+            push word [bp+6]
+            xor ah, ah
+            push ax
+            call drawchar
+            add dx, bx
+            inc si
+            jmp dt_next
+dt_done:    pop si
+            pop dx
+            pop bx
+            pop ax
+            pop bp
+            ret 10
+
+; centertext - draws a string so that its middle is at a given x
+; Parameters (pushed in this order): x of the middle, y (pixels), colour,
+;            scale, offset of the string
+; Registers changed : none
+centertext:
+            push bp
+            mov bp, sp
+            push ax
+            push bx
+            push cx
+            push dx
+            push si
+            mov si, [bp+4]
+            xor bx, bx
+ct_len:     cmp byte [si+bx], 0
+            je ct_done
+            inc bx
+            jmp ct_len
+ct_done:    mov ax, bx
+            shl ax, 1
+            mov dx, ax
+            shl ax, 1
+            add ax, dx              ; ax = 6 * length
+            dec ax                  ; no gap after the last letter
+            mov cx, [bp+6]
+            mul cx                  ; ax = width in pixels
+            shr ax, 1
+            mov dx, [bp+12]
+            sub dx, ax              ; dx = x of the first letter
+            push dx
+            push word [bp+10]
+            push word [bp+8]
+            push word [bp+6]
+            push si
+            call drawtext
+            pop si
+            pop dx
+            pop cx
+            pop bx
+            pop ax
+            pop bp
+            ret 10
+
+; printcenter - normal size string in the middle of the screen
+; Parameters (pushed in this order): y (pixels), colour, offset of string
+; Registers changed : none
+printcenter:
+            push bp
+            mov bp, sp
+            push ax
+            PUSHI 160
+            push word [bp+8]
+            push word [bp+6]
+            PUSHI 1
+            push word [bp+4]
+            call centertext
+            pop ax
+            pop bp
+            ret 6
+
+; printnum - draws a decimal number with leading zeros (fixed width)
+; Parameters (pushed in this order): x, y (pixels), colour, number, width
 ; Registers changed : none
 ; Note: if the number needs more digits than width, the top digits are lost
 printnum:   push bp
@@ -331,31 +848,27 @@ printnum:   push bp
             push bx
             push cx
             push dx
-            push di
-            push es
-            mov ax, 0xb800
-            mov es, ax
-            mov al, 80
-            mul byte [bp+10]        ; ax = y * 80
-            add ax, [bp+12]         ; add x
-            shl ax, 1
-            mov di, ax
-            mov ax, [bp+6]          ; ax = number
-            mov bx, 10              ; divide by 10
-            mov cx, [bp+4]          ; one loop per digit
-pn_div:     xor dx, dx
-            div bx                  ; remainder = right-most digit
-            add dl, 0x30            ; turn digit into ASCII
-            push dx                 ; stack reverses the order for us
-            loop pn_div
+            push si
+            mov ax, [bp+6]
+            mov bx, 10
             mov cx, [bp+4]
-pn_out:     pop dx                  ; left-most digit comes out first
-            mov dh, [bp+8]          ; attach attribute
-            mov [es:di], dx
-            add di, 2
+pn_div:     xor dx, dx
+            div bx
+            add dl, '0'
+            push dx                 ; digits come out backwards: keep them
+            loop pn_div
+            mov si, [bp+12]         ; si = x of the next digit
+            mov cx, [bp+4]
+pn_out:     pop dx
+            push si
+            push word [bp+10]
+            push word [bp+8]
+            PUSHI 1
+            push dx
+            call drawchar
+            add si, 6
             loop pn_out
-            pop es
-            pop di
+            pop si
             pop dx
             pop cx
             pop bx
@@ -363,60 +876,167 @@ pn_out:     pop dx                  ; left-most digit comes out first
             pop bp
             ret 10
 
-; hidecursor - moves the blinking cursor below the screen so it is invisible
-; Parameters : none
+; drawsprite - draws a picture (colour bytes made by buildsprite). Pixels
+;              with the value 0xFF are skipped, so the background shows.
+; Parameters (pushed in this order): x, y (pixels), width, height of the
+;            picture, offset of the colour bytes, scale (1 = normal, 2 = double)
 ; Registers changed : none
-hidecursor: push ax
+drawsprite:
+            push bp
+            mov bp, sp
+            push ax
             push bx
+            push cx
             push dx
-            mov ah, 2               ; BIOS video: set cursor position
-            xor bh, bh              ; page 0
-            mov dx, 0x1900          ; row 25 (outside the screen), col 0
-            int 0x10
+            push si
+            push di
+            push es
+            mov ax, BUFSEG
+            mov es, ax
+            mov ax, [bp+12]
+            mov bx, 320
+            mul bx
+            add ax, [bp+14]
+            mov di, ax              ; di = top left pixel
+            mov si, [bp+6]
+            mov dx, [bp+8]          ; dx = picture rows left
+            cld
+sp_row:     mov bx, [bp+4]          ; bx = how often this row is drawn
+sp_rep:     push di
+            mov cx, [bp+10]
+sp_pix:     lodsb
+            mov ah, [bp+4]          ; ah = how many screen pixels per picture pixel
+            cmp al, 0xFF
+            je sp_gap
+sp_put:     stosb
+            dec ah
+            jnz sp_put
+            jmp sp_next
+sp_gap:     mov al, ah
+            xor ah, ah
+            add di, ax              ; skip the see-through pixel
+sp_next:    loop sp_pix
+            pop di
+            add di, 320
+            dec bx
+            jz sp_rowdone
+            sub si, [bp+10]         ; same picture row again
+            jmp sp_rep
+sp_rowdone: dec dx
+            jnz sp_row
+            pop es
+            pop di
+            pop si
             pop dx
+            pop cx
             pop bx
             pop ax
-            ret
+            pop bp
+            ret 12
 
-; drawbackground - draws HUD bar, home band, roads, median, start strip
-;                  and the "HOME" and "SAFE ZONE" labels
+; drawbackground - draws HUD bar, river, roads, median, start strip, the lane
+;                  lines, the waves and the "HOME" / "SAFE ZONE" labels
 ; Parameters : none
 ; Registers changed : none
 drawbackground:
             push ax
+            push bx
+            push cx
+            push dx
+            push si
             PUSHI background_table
             PUSHI BACKGROUND_COUNT
             call drawrects
-            PUSHI 2                 ; "HOME" label, centred on row 2
+            xor si, si              ; ---- river waves
+            mov cx, 3
+dbg_wave:   mov dx, [wave_table+si]      ; dx = y
+            mov bx, [wave_table+si+2]    ; bx = x of the first wave
+dbg_dash:   push bx
+            push dx
+            PUSHI 6
+            PUSHI 1
+            PUSHI LIGHTCYAN
+            call fillpx
+            add bx, 20
+            cmp bx, 320
+            jb dbg_dash
+            add si, 4
+            loop dbg_wave
+            xor si, si              ; ---- white lines at the road edges
+            mov cx, 4
+dbg_edge:   PUSHI 0
+            push word [edge_y+si]
+            PUSHI 320
+            PUSHI 1
+            PUSHI WHITE
+            call fillpx
+            add si, 2
+            loop dbg_edge
+            xor si, si              ; ---- yellow dashes between the lanes
+            mov cx, 4
+dbg_lane:   xor bx, bx
+dbg_seg:    push bx
+            push word [dash_y+si]
+            PUSHI 12
+            PUSHI 2
+            PUSHI YELLOW
+            call fillpx
+            add bx, 20
+            cmp bx, 320
+            jb dbg_seg
+            add si, 2
+            loop dbg_lane
+            PUSHI 16
             PUSHI HOME_COLOR
             PUSHI home_label
             call printcenter
-            PUSHI 12                ; "SAFE ZONE" label, centred in the median
+            PUSHI 97
             PUSHI SAFE_COLOR
             PUSHI safe_label
             call printcenter
-            PUSHI 24                ; controls on the black footer bar
-            PUSHI 0x0F
+            PUSHI 193
+            PUSHI WHITE
             PUSHI footer_text
             call printcenter
+            pop si
+            pop dx
+            pop cx
+            pop bx
             pop ax
             ret
 
-; drawslots - draws the 3 home slots, with a frog inside each filled slot
+; drawslots - draws the 3 home slots (lily pads), with a frog inside each
+;             filled slot
 ; Parameters : none (reads slot_col and slot_filled)
 ; Registers changed : none
 drawslots:  push ax
             push cx
             push si
-            PUSHI slot_table
-            PUSHI SLOT_COUNT
-            call drawrects          ; empty black slots first
-            xor si, si              ; si = slot * 2
-            mov cx, SLOT_COUNT
-ds_next:    cmp word [slot_filled+si], 0
+            xor si, si
+            mov cx, 3
+ds_next:    mov ax, [slot_col+si]
+            shl ax, 1
+            shl ax, 1               ; ax = x in pixels
+            push ax
+            PUSHI 24
+            PUSHI 32
+            PUSHI 16
+            PUSHI GREEN
+            call fillpx             ; dark edge of the lily pad
+            mov ax, [slot_col+si]
+            shl ax, 1
+            shl ax, 1
+            add ax, 2
+            push ax
+            PUSHI 26
+            PUSHI 28
+            PUSHI 12
+            PUSHI LIGHTGREEN
+            call fillpx             ; bright middle
+            cmp word [slot_filled+si], 0
             je ds_skip
             mov ax, [slot_col+si]
-            add ax, 2               ; frog sits in the middle of the slot
+            add ax, 2
             push ax
             PUSHI 3
             call drawfrogat
@@ -427,10 +1047,10 @@ ds_skip:    add si, 2
             pop ax
             ret
 
-; drawcar - draws one car (6 wide, 2 rows tall) facing its direction.
-;            A car near the right edge continues on the left edge.
-; Parameters (pushed in this order): x, y (top row), attribute,
-;            direction (1 = right, -1 = left)
+; drawcar - draws one car (24 x 14 pixels) in a lane. A car near the right
+;           edge continues on the left edge.
+; Parameters (pushed in this order): car column (cells), y (pixels),
+;            offset of the car's colour bytes
 ; Registers changed : none
 drawcar:    push bp
             mov bp, sp
@@ -441,32 +1061,34 @@ drawcar:    push bp
             push si
             push di
             push es
-            mov ax, 0xb800
+            mov ax, BUFSEG
             mov es, ax
-            mov al, 80
-            mul byte [bp+8]         ; ax = y * 80
-            shl ax, 1
-            mov dx, ax              ; dx = byte offset of the car's top row
-            mov si, car_facing_right        ; assume moving right
-            cmp word [bp+4], 1
-            je dcar_go
-            mov si, car_facing_left         ; otherwise use the left-facing sprite
-dcar_go:    mov bx, [bp+10]         ; bx = column of the next character
-            mov ah, [bp+6]          ; ah = colour of the car
-            mov cx, 6               ; the car is 6 characters wide
+            mov ax, [bp+6]
+            mov bx, 320
+            mul bx
+            mov bx, ax              ; bx = start of the first pixel row
+            mov si, [bp+4]
+            mov dx, 14              ; 14 pixel rows
             cld
-dcar_cell:  lodsb                   ; al = next character of the sprite
+dcar_row:   mov ax, [bp+8]
+            shl ax, 1
+            shl ax, 1               ; ax = x in pixels
             mov di, bx
-            shl di, 1
-            add di, dx              ; di = screen offset of this column
-            mov [es:di], ax         ; top row of the car
-            mov al, [si+5]          ; bottom character of the same column
-            mov [es:di+160], ax     ; bottom row of the car
-            inc bx
-            cmp bx, 80              ; past the right edge? start again at 0
-            jb dcar_next
-            xor bx, bx
-dcar_next:  loop dcar_cell
+            add di, ax
+            mov cx, 320
+            sub cx, ax              ; pixels left before the right edge
+            cmp cx, 24
+            jbe dcar_part
+            mov cx, 24
+dcar_part:  mov ax, 24
+            sub ax, cx              ; ax = pixels that wrap round to the left edge
+            rep movsb
+            mov cx, ax
+            mov di, bx              ; left edge of this pixel row
+            rep movsb
+            add bx, 320
+            dec dx
+            jnz dcar_row
             pop es
             pop di
             pop si
@@ -475,7 +1097,7 @@ dcar_next:  loop dcar_cell
             pop bx
             pop ax
             pop bp
-            ret 8
+            ret 6
 
 ; drawlane - clears one lane and draws its 4 cars
 ; Parameters (pushed): lane number * 2 (offset into the lane tables)
@@ -485,26 +1107,43 @@ drawlane:   push bp
             push ax
             push bx
             push cx
+            push dx
             push si
             mov si, [bp+4]          ; si = lane * 2
-            push word [lane_row+si] ; wipe the 2 rows of this lane
             PUSHI 0
-            PUSHI 2
-            PUSHI 80
-            PUSHI ROAD_CELL
-            call fillrect
+            mov ax, [lane_row+si]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            inc ax                  ; the lane lines stay: first and last pixel row
+            push ax
+            PUSHI 320
+            PUSHI 14
+            PUSHI ROAD_COLOR
+            call fillpx
+            mov ax, si
+            shr ax, 1
+            mov bx, CAR_BYTES
+            mul bx
+            add ax, car_gfx
+            mov dx, ax              ; dx = this lane's car picture
             mov bx, si
             shl bx, 1
-            shl bx, 1               ; bx = lane * 8 = offset of its first car
+            shl bx, 1               ; bx = offset of the lane's first car
             mov cx, CARS_PER_LANE
 dl_car:     push word [car_col+bx]
-            push word [lane_row+si]
-            push word [lane_color+si]
-            push word [lane_direction+si]
+            mov ax, [lane_row+si]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            inc ax
+            push ax
+            push dx
             call drawcar
             add bx, 2
             loop dl_car
             pop si
+            pop dx
             pop cx
             pop bx
             pop ax
@@ -526,41 +1165,31 @@ dc_lane:    push si
             pop cx
             ret
 
-; drawfrogat - draws the frog picture (frog_cells) at any screen position
+; drawfrogat - draws the frog picture (16 x 16 pixels) at a cell position
 ; Parameters (pushed in this order): x (column), y (top row)
 ; Registers changed : none
 drawfrogat: push bp
             mov bp, sp
             push ax
-            push bx
-            push cx
-            push di
-            push es
-            mov ax, 0xb800
-            mov es, ax
-            mov al, 80
-            mul byte [bp+4]         ; ax = y * 80
-            add ax, [bp+6]          ; add x
+            mov ax, [bp+6]
             shl ax, 1
-            mov di, ax              ; di = screen offset of the top-left cell
-            xor bx, bx              ; bx = offset inside frog_cells
-            mov cx, 4               ; 4 cells per row
-daf_cell:   mov ax, [frog_cells+bx]
-            mov [es:di], ax         ; top row
-            mov ax, [frog_cells+8+bx]
-            mov [es:di+160], ax     ; bottom row
-            add bx, 2
-            add di, 2
-            loop daf_cell
-            pop es
-            pop di
-            pop cx
-            pop bx
+            shl ax, 1
+            push ax                 ; x in pixels
+            mov ax, [bp+4]
+            shl ax, 1
+            shl ax, 1
+            shl ax, 1
+            push ax                 ; y in pixels
+            PUSHI 16
+            PUSHI 16
+            PUSHI frog_gfx
+            PUSHI 1
+            call drawsprite
             pop ax
             pop bp
             ret 4
 
-; drawfrog - draws the frog (4 wide, 2 tall) at frog_col, frog_row
+; drawfrog - draws the frog at frog_col, frog_row
 ; Parameters : none (reads frog_col and frog_row)
 ; Registers changed : none
 drawfrog:   push word [frog_col]
@@ -568,29 +1197,31 @@ drawfrog:   push word [frog_col]
             call drawfrogat
             ret
 
-; drawhearts - draws the lives as red hearts in the HUD (3 places)
+; drawhearts - draws the lives as 3 hearts in the HUD (grey = life lost)
 ; Parameters : none (reads lives_left)
 ; Registers changed : none
 drawhearts: push ax
             push bx
             push cx
-            push di
-            push es
-            mov ax, 0xb800
-            mov es, ax
-            mov di, 48              ; row 0, column 24 (2 bytes per cell)
-            mov bx, [lives_left]
-            mov cx, 3               ; room for 3 hearts
-dh_next:    mov ax, HEART_CELL
-            cmp bx, 0
-            jg dh_put               ; a life is left: draw a heart
-            mov ax, 0x1F20          ; otherwise a blank cell
-dh_put:     mov [es:di], ax
-            add di, 4               ; hearts are 2 columns apart
-            dec bx
-            loop dh_next
-            pop es
-            pop di
+            push dx
+            mov bx, 120             ; x of the first heart
+            xor cx, cx              ; cx = heart number 0, 1, 2
+dh_next:    mov dx, heart_red
+            cmp [lives_left], cx
+            jg dh_put
+            mov dx, heart_grey      ; this life is lost
+dh_put:     push bx
+            PUSHI 1
+            PUSHI 7
+            PUSHI 6
+            push dx
+            PUSHI 1
+            call drawsprite
+            add bx, 10
+            inc cx
+            cmp cx, 3
+            jb dh_next
+            pop dx
             pop cx
             pop bx
             pop ax
@@ -600,46 +1231,57 @@ dh_put:     mov [es:di], ax
 ; Parameters : none (reads player_score, lives_left, current_level, seconds_left)
 ; Registers changed : none
 drawhud:    push ax
-            PUSHI 1                 ; "SCORE"
             PUSHI 0
+            PUSHI 0
+            PUSHI 320
+            PUSHI 8
+            PUSHI BLUE
+            call fillpx             ; clean bar, so the old numbers disappear
+            PUSHI 4
+            PUSHI 1
             PUSHI HUD_COLOR
+            PUSHI 1
             PUSHI score_label
-            call printstr
-            PUSHI 7                 ; score value, 4 digits
-            PUSHI 0
+            call drawtext
+            PUSHI 40
+            PUSHI 1
             PUSHI HUD_NUMBER_COLOR
             push word [player_score]
             PUSHI 5
             call printnum
-            PUSHI 18                ; "LIVES"
-            PUSHI 0
+            PUSHI 84
+            PUSHI 1
             PUSHI HUD_COLOR
+            PUSHI 1
             PUSHI lives_label
-            call printstr
-            call drawhearts         ; one heart for every life left
-            PUSHI 30                ; "LEVEL"
-            PUSHI 0
+            call drawtext
+            call drawhearts
+            PUSHI 160
+            PUSHI 1
             PUSHI HUD_COLOR
+            PUSHI 1
             PUSHI level_label
-            call printstr
-            PUSHI 36                ; level value, 2 digits
-            PUSHI 0
+            call drawtext
+            PUSHI 196
+            PUSHI 1
             PUSHI HUD_NUMBER_COLOR
             push word [current_level]
             PUSHI 2
             call printnum
-            PUSHI 48                ; title
-            PUSHI 0
-            PUSHI HUD_NUMBER_COLOR
+            PUSHI 216
+            PUSHI 1
+            PUSHI LIGHTGREEN
+            PUSHI 1
             PUSHI title_text
-            call printstr
-            PUSHI 65                ; "TIME"
-            PUSHI 0
+            call drawtext
+            PUSHI 264
+            PUSHI 1
             PUSHI HUD_COLOR
+            PUSHI 1
             PUSHI time_label
-            call printstr
-            PUSHI 70                ; time value, 2 digits
-            PUSHI 0
+            call drawtext
+            PUSHI 292
+            PUSHI 1
             PUSHI HUD_NUMBER_COLOR
             push word [seconds_left]
             PUSHI 2
@@ -647,216 +1289,150 @@ drawhud:    push ax
             pop ax
             ret
 
-; printcenter - prints a zero-terminated string centered on a row
-; Parameters (pushed in this order): y (row), attribute, offset of string
+; border - draws the brown bars with yellow squares on the top and bottom
+; Parameters : none
 ; Registers changed : none
-printcenter:
-            push bp
-            mov bp, sp
-            push ax
+border:     push ax
             push bx
-            push si
-            mov si, [bp+4]          ; si = string
-            xor bx, bx              ; bx will count the length
-pc_len:     cmp byte [si+bx], 0
-            je pc_done
-            inc bx
-            jmp pc_len
-pc_done:    mov ax, 80
-            sub ax, bx
-            shr ax, 1               ; x = (80 - length) / 2
-            push ax                 ; x
-            push word [bp+8]        ; y
-            push word [bp+6]        ; attribute
-            push si                 ; string
-            call printstr
-            pop si
+            PUSHI 0
+            PUSHI 0
+            PUSHI 320
+            PUSHI 8
+            PUSHI BROWN
+            call fillpx
+            PUSHI 0
+            PUSHI 192
+            PUSHI 320
+            PUSHI 8
+            PUSHI BROWN
+            call fillpx
+            xor bx, bx
+bd_next:    push bx
+            PUSHI 2
+            PUSHI 4
+            PUSHI 4
+            PUSHI YELLOW
+            call fillpx
+            push bx
+            PUSHI 194
+            PUSHI 4
+            PUSHI 4
+            PUSHI YELLOW
+            call fillpx
+            add bx, 8
+            cmp bx, 320
+            jb bd_next
             pop bx
             pop ax
-            pop bp
-            ret 6
+            ret
 
-; drawglyph - draws one big letter using full-block characters
-; Parameters (pushed in this order): x, y, attribute, offset of glyph data,
-;            width of the letter in pixels (each pixel is 2 cells wide)
-; Registers changed : none
-drawglyph:  push bp
-            mov bp, sp
-            push ax
-            push bx
-            push cx
-            push dx
-            push si
-            push di
-            push es
-            mov ax, 0xb800
-            mov es, ax
-            mov al, 80
-            mul byte [bp+10]        ; ax = y * 80
-            add ax, [bp+12]         ; add x
-            shl ax, 1
-            mov di, ax              ; di = screen offset of top-left pixel
-            mov si, [bp+6]          ; si = glyph rows
-            mov dh, [bp+8]          ; attribute
-            mov dl, 0xDB            ; full block character
-            mov bx, 5               ; rows left
-            cld
-dg_row:     lodsb                   ; al = bit pattern of this row
-            mov ah, al
-            mov cx, [bp+4]          ; pixels per row
-            push di                 ; remember start of this screen row
-dg_pix:     test ah, 0x80           ; is the left-most bit set?
-            jz dg_skip
-            mov [es:di], dx         ; each pixel is 2 cells wide
-            mov [es:di+2], dx
-dg_skip:    add di, 4
-            shl ah, 1               ; next bit moves into position
-            loop dg_pix
-            pop di
-            add di, 160             ; next screen row
-            dec bx
-            jnz dg_row
-            pop es
-            pop di
-            pop si
-            pop dx
-            pop cx
-            pop bx
-            pop ax
-            pop bp
-            ret 10
-
-; drawbigword - draws a word of big letters
-; Parameters (pushed in this order): x, y, attribute, offset of the word
-;            (glyph numbers ending in 0xFF), offset of the glyph shapes,
-;            width of a letter in pixels
-; Registers changed : none
-drawbigword:
-            push bp
-            mov bp, sp
-            push ax
-            push bx
-            push dx
-            push si
-            mov dx, [bp+14]         ; dx = x of the current letter
-            mov si, [bp+8]          ; si = next glyph number of the word
-bw_next:    xor ax, ax
-            mov al, [si]
-            cmp al, 0xFF            ; 0xFF ends the word
-            je bw_done
-            mov bl, 5
-            mul bl                  ; ax = glyph * 5 bytes
-            add ax, [bp+6]          ; ax = address of the glyph
-            push dx                 ; x
-            push word [bp+12]       ; y
-            push word [bp+10]       ; attribute
-            push ax                 ; glyph address
-            push word [bp+4]        ; width in pixels
-            call drawglyph
-            mov ax, [bp+4]
-            shl ax, 1               ; letter width in cells
-            inc ax                  ; plus one empty column
-            add dx, ax
-            inc si
-            jmp bw_next
-bw_done:    pop si
-            pop dx
-            pop bx
-            pop ax
-            pop bp
-            ret 12
-
-; drawbigtitle - draws the word FROGGER in big letters
-; Parameters (pushed in this order): x, y, attribute
-; Registers changed : none
-drawbigtitle:
-            push bp
-            mov bp, sp
-            push ax
-            push word [bp+8]        ; x
-            push word [bp+6]        ; y
-            push word [bp+4]        ; attribute
-            PUSHI title_letter_order
-            PUSHI big_letter_shapes
-            PUSHI 3                 ; FROGGER letters are 3 pixels wide
-            call drawbigword
-            pop ax
-            pop bp
-            ret 6
-
-; splashscreen - draws the title screen (big title, credits, instructions)
+; splashscreen - draws the title screen (big title, frogs, cars, credits,
+;                instructions) and shows it
 ; Parameters : none
 ; Registers changed : none
 splashscreen:
             push ax
             call clrscr
-            PUSHI 0                 ; brown and yellow hatched border, top
-            PUSHI 0
-            PUSHI 1
-            PUSHI 80
-            PUSHI 0x6EB1
-            call fillrect
-            PUSHI 24                ; and bottom
-            PUSHI 0
-            PUSHI 1
-            PUSHI 80
-            PUSHI 0x6EB1
-            call fillrect
-            PUSHI 17                ; brown shadow, one column right and one row down
-            PUSHI 5
+            call border
+            PUSHI 163               ; title shadow
+            PUSHI 23
             PUSHI SPLASH_BROWN
-            call drawbigtitle
-            PUSHI 16                ; bright green FROGGER on top, x = 16, y = 4
-            PUSHI 4
+            PUSHI 5
+            PUSHI title_text
+            call centertext
+            PUSHI 160               ; title
+            PUSHI 20
             PUSHI SPLASH_GREEN
-            call drawbigtitle
-            PUSHI 11
+            PUSHI 5
+            PUSHI title_text
+            call centertext
+            PUSHI 16                ; a big frog on each side
+            PUSHI 24
+            PUSHI 16
+            PUSHI 16
+            PUSHI frog_gfx
+            PUSHI 2
+            call drawsprite
+            PUSHI 272
+            PUSHI 24
+            PUSHI 16
+            PUSHI 16
+            PUSHI frog_gfx
+            PUSHI 2
+            call drawsprite
+            PUSHI 0                 ; a little road with four cars
+            PUSHI 64
+            PUSHI 320
+            PUSHI 16
+            PUSHI ROAD_COLOR
+            call fillpx
+            PUSHI 3
+            PUSHI 65
+            PUSHI car_gfx
+            call drawcar
+            PUSHI 23
+            PUSHI 65
+            PUSHI car_gfx + CAR_BYTES
+            call drawcar
+            PUSHI 43
+            PUSHI 65
+            PUSHI car_gfx + 2 * CAR_BYTES
+            call drawcar
+            PUSHI 63
+            PUSHI 65
+            PUSHI car_gfx + 3 * CAR_BYTES
+            call drawcar
+            PUSHI 86
             PUSHI SPLASH_YELLOW
             PUSHI splash_subtitle
             call printcenter
-            PUSHI 13
+            PUSHI 98
             PUSHI SPLASH_BLUE
             PUSHI splash_help_header
             call printcenter
-            PUSHI 23                ; the three help lines share column 23
-            PUSHI 14
+            PUSHI 56
+            PUSHI 110
             PUSHI SPLASH_WHITE
+            PUSHI 1
             PUSHI splash_help_arrows
-            call printstr
-            PUSHI 23
-            PUSHI 15
+            call drawtext
+            PUSHI 56
+            PUSHI 120
             PUSHI SPLASH_WHITE
+            PUSHI 1
             PUSHI splash_help_esc
-            call printstr
-            PUSHI 23
-            PUSHI 16
+            call drawtext
+            PUSHI 56
+            PUSHI 130
             PUSHI SPLASH_WHITE
+            PUSHI 1
             PUSHI splash_help_goal
-            call printstr
-            PUSHI 18
+            call drawtext
+            PUSHI 144
             PUSHI SPLASH_YELLOW
             PUSHI splash_tip_cars
             call printcenter
-            PUSHI 19
+            PUSHI 154
             PUSHI SPLASH_GREEN
             PUSHI splash_tip_score
             call printcenter
-            PUSHI 20                ; group members (name and roll number)
+            PUSHI 166
             PUSHI SPLASH_WHITE
             PUSHI splash_names
             call printcenter
-            PUSHI 21
+            PUSHI 176
             PUSHI SPLASH_YELLOW
             PUSHI splash_term
             call printcenter
-            PUSHI 23
+            PUSHI 185
             PUSHI SPLASH_WHITE
             PUSHI splash_press_key
             call printcenter
+            call present
             pop ax
             ret
 
-; redrawscreen - redraws the whole game screen from the variables
+; redrawscreen - redraws the whole game screen from the variables and shows it
 ; Parameters : none
 ; Registers changed : none
 redrawscreen:
@@ -865,6 +1441,7 @@ redrawscreen:
             call drawcars
             call drawhud
             call drawfrog
+            call present
             ret
 
 ; movelane - moves every car of one lane by one column and redraws the lane.
@@ -881,11 +1458,11 @@ movelane:   push bp
             mov si, [bp+4]          ; si = lane * 2
             mov bx, si
             shl bx, 1
-            shl bx, 1               ; bx = offset of the lane's first car
+            shl bx, 1
             mov dx, [lane_direction+si]
             mov cx, CARS_PER_LANE
 ml_car:     mov ax, [car_col+bx]
-            add ax, dx              ; one column right (+1) or left (-1)
+            add ax, dx
             cmp ax, 80
             jl ml_notright
             xor ax, ax              ; left the right edge: back to column 0
@@ -896,6 +1473,7 @@ ml_notright:
 ml_store:   mov [car_col+bx], ax
             add bx, 2
             loop ml_car
+            mov word [dirty], 1
             push si
             call drawlane
             pop si
@@ -920,7 +1498,7 @@ checkcollision:
             xor si, si              ; si = lane * 2
             mov dx, LANE_COUNT
 cc_lane:    mov ax, [lane_row+si]
-            cmp ax, [frog_row]      ; is the frog on this lane's rows?
+            cmp ax, [frog_row]
             jne cc_nextlane
             mov bx, si
             shl bx, 1
@@ -928,7 +1506,7 @@ cc_lane:    mov ax, [lane_row+si]
             mov cx, CARS_PER_LANE
 cc_car:     mov ax, [frog_col]
             sub ax, [car_col+bx]    ; gap = frog column - car column
-            cmp ax, -3              ; frog is 4 wide, car is 6 wide:
+            cmp ax, -3
             jl cc_far               ; they overlap when gap is -3 .. 5
             cmp ax, 5
             jle cc_hit
@@ -941,7 +1519,7 @@ cc_nextlane:
             add si, 2
             dec dx
             jnz cc_lane
-            xor ax, ax              ; no car touched the frog
+            xor ax, ax
             jmp cc_done
 cc_hit:     mov ax, 1
 cc_done:    pop si
@@ -966,7 +1544,7 @@ losealife:  dec word [lives_left]
             call resetfrog
             cmp word [lives_left], 0
             jne ll_draw
-            mov word [game_state], 1        ; no lives left: game over
+            mov word [game_state], 1
 ll_draw:    call redrawscreen
             ret
 
@@ -983,7 +1561,7 @@ lu_lane:    cmp word [lane_delay+si], 1     ; delay 1 is the fastest possible
 lu_keep:    add si, 2
             loop lu_lane
             inc word [current_level]
-            mov word [slot_filled], 0       ; empty all home slots again
+            mov word [slot_filled], 0
             mov word [slot_filled+2], 0
             mov word [slot_filled+4], 0
             pop si
@@ -1003,8 +1581,8 @@ landfrog:   push bp
             mov ax, [seconds_left]
             add ax, 50              ; 50 points plus the time left
             add [player_score], ax
-            call resetfrog          ; a new frog starts again
-            mov ax, [slot_filled]   ; are all three slots full?
+            call resetfrog
+            mov ax, [slot_filled]
             and ax, [slot_filled+2]
             and ax, [slot_filled+4]
             jz lf_draw
@@ -1027,7 +1605,7 @@ findslot:   push bp
             xor si, si
             mov cx, SLOT_COUNT
 fs_next:    mov bx, [bp+4]
-            sub bx, [slot_col+si]   ; distance from the slot's left edge
+            sub bx, [slot_col+si]
             cmp bx, 0
             jl fs_skip
             cmp bx, 4               ; slot is 8 wide, frog is 4 wide
@@ -1052,10 +1630,10 @@ movefrog:   push bp
             push bx
             push si
             mov ax, [frog_col]
-            add ax, [bp+6]          ; ax = new column
+            add ax, [bp+6]
             mov bx, [frog_row]
-            add bx, [bp+4]          ; bx = new row
-            cmp ax, 0               ; stay inside the screen
+            add bx, [bp+4]
+            cmp ax, 0
             jl mf_done
             cmp ax, 76              ; frog is 4 wide: last column is 76
             jg mf_done
@@ -1069,7 +1647,7 @@ movefrog:   push bp
             je mf_done
             mov si, ax
             cmp word [slot_filled+si], 0
-            jne mf_done             ; slot already has a frog
+            jne mf_done
             push si
             call landfrog
             jmp mf_done
@@ -1093,19 +1671,19 @@ handlekey:  push bp
             mov bp, sp
             push ax
             mov ax, [bp+4]
-            cmp ax, 0x01            ; ESC
+            cmp ax, 0x01
             je hk_esc
-            cmp ax, 0x48            ; up arrow
+            cmp ax, 0x48
             je hk_up
-            cmp ax, 0x50            ; down arrow
+            cmp ax, 0x50
             je hk_down
-            cmp ax, 0x4B            ; left arrow
+            cmp ax, 0x4B
             je hk_left
-            cmp ax, 0x4D            ; right arrow
+            cmp ax, 0x4D
             je hk_right
             jmp hk_done
-hk_esc:     mov word [paused], 1        ; stop the game at once
-            mov word [exit_asked], 1    ; the main program asks Y / N
+hk_esc:     mov word [paused], 1
+            mov word [exit_asked], 1
             jmp hk_done
 hk_up:      PUSHI 0
             PUSHI -2
@@ -1136,7 +1714,7 @@ gametick:   push ax
             mov cx, LANE_COUNT
 gt_lane:    inc word [lane_wait+si]
             mov ax, [lane_wait+si]
-            cmp ax, [lane_delay+si] ; has this lane waited long enough?
+            cmp ax, [lane_delay+si]
             jb gt_next
             mov word [lane_wait+si], 0
             push si
@@ -1144,7 +1722,7 @@ gt_lane:    inc word [lane_wait+si]
 gt_next:    add si, 2
             loop gt_lane
             inc word [tick_in_second]
-            cmp word [tick_in_second], 18   ; 18 ticks is about one second
+            cmp word [tick_in_second], 18
             jb gt_frog
             mov word [tick_in_second], 0
             dec word [seconds_left]
@@ -1152,12 +1730,16 @@ gt_next:    add si, 2
             call losealife          ; time ran out: lose a life
             jmp gt_done
 gt_showtime:
+            mov word [dirty], 1
             call drawhud
 gt_frog:    call drawfrog           ; a moving lane may have wiped the frog
             call checkcollision     ; a car may have driven into the frog
             test ax, ax
-            jz gt_done
+            jz gt_show
             call losealife
+gt_show:    cmp word [dirty], 0     ; show the hidden screen only if it changed
+            je gt_done
+            call present
 gt_done:    pop si
             pop cx
             pop ax
@@ -1173,18 +1755,18 @@ hookvectors:
             push es
             xor ax, ax
             mov es, ax              ; es = segment of the IVT
-            cli                     ; no interrupt while we change vectors
-            mov ax, [es:9*4]        ; keyboard: save the old vector
+            cli
+            mov ax, [es:9*4]
             mov [old_kb], ax
             mov ax, [es:9*4+2]
             mov [old_kb+2], ax
-            mov word [es:9*4], kbisr        ; and point int 9 to our routine
+            mov word [es:9*4], kbisr
             mov [es:9*4+2], cs
-            mov ax, [es:8*4]        ; timer: save the old vector
+            mov ax, [es:8*4]
             mov [old_timer], ax
             mov ax, [es:8*4+2]
             mov [old_timer+2], ax
-            mov word [es:8*4], timerisr     ; and point int 8 to our routine
+            mov word [es:8*4], timerisr
             mov [es:8*4+2], cs
             sti
             pop es
@@ -1229,7 +1811,7 @@ kbisr:      push ax
             push ds
             push es
             mov ax, cs
-            mov ds, ax              ; our data is in the code segment
+            mov ds, ax
             cmp word [paused], 0
             jne kb_chain            ; paused: hand the key to the BIOS
             in al, 0x60             ; al = scan code of the key
@@ -1244,7 +1826,7 @@ kbisr:      push ax
             test bl, 0x80           ; top bit set = key released: ignore
             jnz kb_done
             cmp word [game_state], 0
-            jne kb_done             ; the game is already over
+            jne kb_done
             xor bh, bh
             push bx                 ; parameter: the scan code
             call handlekey
@@ -1267,7 +1849,7 @@ kb_chain:   pop es
             pop cx
             pop bx
             pop ax
-            jmp far [cs:old_kb]     ; the BIOS routine does the rest and its iret
+            jmp far [cs:old_kb]
 
 ; timerisr - our timer interrupt service routine (int 8, Part C)
 ; Runs 18.2 times a second. While the game is running (not paused, not over)
@@ -1289,7 +1871,7 @@ timerisr:   push ax
             cmp word [paused], 0
             jne tm_chain            ; paused: the game stands still
             cmp word [game_state], 0
-            jne tm_chain            ; game over: nothing to move
+            jne tm_chain
             call gametick
 tm_chain:   pop es
             pop ds
@@ -1302,6 +1884,7 @@ tm_chain:   pop es
             pop ax
             jmp far [cs:old_timer]
 
+
 ; confirmexit - asks "Are you sure you want to exit the game?" (Part B)
 ; The game is already paused (the keyboard ISR set paused when ESC came).
 ; The answer is read with the BIOS keyboard software interrupt int 16h.
@@ -1311,28 +1894,29 @@ tm_chain:   pop es
 ; Registers changed : none
 confirmexit:
             push ax
-            PUSHI 9                 ; black panel with a yellow frame
-            PUSHI 14
-            PUSHI 7
-            PUSHI 52
-            PUSHI 0x0720
-            call fillrect
-            PUSHI 14
             PUSHI 9
-            PUSHI 52
+            PUSHI 8
             PUSHI 7
-            PUSHI 0x0E
+            PUSHI 64
+            PUSHI BLACK
+            call fillrect
+            PUSHI 8
+            PUSHI 9
+            PUSHI 64
+            PUSHI 7
+            PUSHI YELLOW
             call drawbox
-            PUSHI 11
-            PUSHI 0x0F
+            PUSHI 88
+            PUSHI WHITE
             PUSHI sure_text
             call printcenter
-            PUSHI 13
-            PUSHI 0x0A
+            PUSHI 104
+            PUSHI LIGHTGREEN
             PUSHI sure_keys
             call printcenter
+            call present
             call flushkeys
-ce_wait:    xor ah, ah              ; int 16h, service 0: wait for a key
+ce_wait:    xor ah, ah
             int 0x16
             cmp al, 'y'
             je ce_yes
@@ -1342,14 +1926,14 @@ ce_wait:    xor ah, ah              ; int 16h, service 0: wait for a key
             je ce_no
             cmp al, 'N'
             je ce_no
-            jmp ce_wait             ; any other key: ask again
+            jmp ce_wait
 ce_yes:     mov word [game_state], 2
             mov word [exit_asked], 0
             jmp ce_done             ; the game stays paused until it is over
 ce_no:      call flushkeys
             mov word [exit_asked], 0
-            call redrawscreen       ; bring the game screen back
-            mov word [paused], 0    ; and let the game run again
+            call redrawscreen
+            mov word [paused], 0
 ce_done:    pop ax
             ret
 
@@ -1381,25 +1965,6 @@ fk_again:   mov ah, 1
 fk_done:    pop ax
             ret
 
-; border - draws the brown and yellow hatched bars on the top and bottom row
-; Parameters : none
-; Registers changed : none
-border:     push ax
-            PUSHI 0
-            PUSHI 0
-            PUSHI 1
-            PUSHI 80
-            PUSHI 0x6EB1
-            call fillrect
-            PUSHI 24
-            PUSHI 0
-            PUSHI 1
-            PUSHI 80
-            PUSHI 0x6EB1
-            call fillrect
-            pop ax
-            ret
-
 ; gameoverscreen - big, bold GAME OVER. Waits for a key.
 ; Parameters : none
 ; Registers changed : none
@@ -1407,269 +1972,187 @@ gameoverscreen:
             push ax
             call clrscr
             call border
-            PUSHI 23                ; dark red shadow of GAME makes it bold
-            PUSHI 4
-            PUSHI 0x04
+            PUSHI 164               ; dark red shadow first, bright red on top
+            PUSHI 28
+            PUSHI RED
+            PUSHI 7
             PUSHI word_game
-            PUSHI over_letter_shapes
-            PUSHI 4
-            call drawbigword
-            PUSHI 22                ; bright red GAME on top
-            PUSHI 3
-            PUSHI 0x0C
+            call centertext
+            PUSHI 160
+            PUSHI 24
+            PUSHI LIGHTRED
+            PUSHI 7
             PUSHI word_game
-            PUSHI over_letter_shapes
-            PUSHI 4
-            call drawbigword
-            PUSHI 23                ; shadow of OVER
-            PUSHI 11
-            PUSHI 0x04
+            call centertext
+            PUSHI 164
+            PUSHI 92
+            PUSHI RED
+            PUSHI 7
             PUSHI word_over
-            PUSHI over_letter_shapes
-            PUSHI 4
-            call drawbigword
-            PUSHI 22                ; bright red OVER on top
-            PUSHI 10
-            PUSHI 0x0C
+            call centertext
+            PUSHI 160
+            PUSHI 88
+            PUSHI LIGHTRED
+            PUSHI 7
             PUSHI word_over
-            PUSHI over_letter_shapes
-            PUSHI 4
-            call drawbigword
-            PUSHI 18
-            PUSHI 0x0E
+            call centertext
+            PUSHI 148
+            PUSHI YELLOW
             PUSHI over_line1
             call printcenter
-            PUSHI 21
-            PUSHI 0x0F
+            PUSHI 172
+            PUSHI WHITE
             PUSHI over_press
             call printcenter
+            call present
             call flushkeys
             call waitkey
             pop ax
             ret
 
-; ==========================================================================
-; drawpicture - draws a picture (list of text rows ending with an empty row)
-; Parameters (pushed in this order): x, y, attribute, offset of picture
-; Registers changed : none
-; ==========================================================================
-drawpicture:
-            push bp
-            mov bp, sp
-            push ax
-            push dx
-            push si
-            mov si, [bp+4]          ; si = first row of the picture
-            mov dx, [bp+8]          ; dx = screen row to draw on
-dp_row:     cmp byte [si], 0        ; an empty row ends the picture
-            je dp_done
-            push word [bp+10]       ; x
-            push dx                 ; y
-            push word [bp+6]        ; attribute
-            push si                 ; this row of text
-            call printstr
-dp_skip:    lodsb                   ; move si past this row's zero
-            test al, al
-            jnz dp_skip
-            inc dx                  ; next screen row
-            jmp dp_row
-dp_done:    pop si
-            pop dx
-            pop ax
-            pop bp
-            ret 8
-
-; drawbox - draws a double-line frame (box characters) on the screen
-; Parameters (pushed in this order): x, y, width, height, attribute
-; Registers changed : none
-drawbox:    push bp
-            mov bp, sp
-            push ax
-            push bx
-            push cx
-            push dx
-            push di
-            push es
-            mov ax, 0xb800
-            mov es, ax
-            mov al, 80
-            mul byte [bp+10]        ; ax = y * 80
-            add ax, [bp+12]         ; add x
-            shl ax, 1
-            mov di, ax              ; di = top-left corner
-            mov bx, ax
-            mov cx, [bp+8]
-            dec cx
-            shl cx, 1
-            add bx, cx              ; bx = top-right corner
-            mov dh, [bp+4]          ; attribute
-            mov dl, 0xC9            ; top-left corner
-            mov [es:di], dx
-            mov dl, 0xBB            ; top-right corner
-            mov [es:bx], dx
-            mov cx, [bp+8]
-            sub cx, 2               ; cells between the corners
-            mov dl, 0xCD            ; horizontal line
-            push di
-bx_top:     add di, 2
-            mov [es:di], dx
-            loop bx_top
-            pop di
-            mov cx, [bp+6]
-            sub cx, 2               ; rows between top and bottom
-            mov dl, 0xBA            ; vertical line
-bx_side:    add di, 160
-            add bx, 160
-            mov [es:di], dx
-            mov [es:bx], dx
-            loop bx_side
-            add di, 160
-            add bx, 160
-            mov dl, 0xC8            ; bottom-left corner
-            mov [es:di], dx
-            mov dl, 0xBC            ; bottom-right corner
-            mov [es:bx], dx
-            mov cx, [bp+8]
-            sub cx, 2
-            mov dl, 0xCD
-bx_bottom:  add di, 2
-            mov [es:di], dx
-            loop bx_bottom
-            pop es
-            pop di
-            pop dx
-            pop cx
-            pop bx
-            pop ax
-            pop bp
-            ret 10
-
 ; resultsscreen - final score and statistics with pictures, then asks what
 ;                 to do next (home screen or exit)
 ; Parameters : none
 ; Returns : AX = 1 to go back to the home screen, 0 to exit to DOS
-; Registers changed : AX  
-resultscreen:
+; Registers changed : AX
+resultsscreen:
             call clrscr
             call border
+            PUSHI 160
+            PUSHI 16
+            PUSHI YELLOW
             PUSHI 2
-            PUSHI 0x0E
             PUSHI res_title
-            call printcenter
-            PUSHI 7                 ; trophy on the left
-            PUSHI 4
-            PUSHI 0x0E
-            PUSHI pic_trophy
-            call drawpicture
-            PUSHI 62                ; frog on the right
-            PUSHI 4
-            PUSHI 0x0A
-            PUSHI pic_frog
-            call drawpicture
-            PUSHI 22                ; frame around the four results
-            PUSHI 4
+            call centertext
+            PUSHI 24                ; trophy on the left (3 times bigger)
+            PUSHI 44
+            PUSHI 12
+            PUSHI 14
+            PUSHI trophy_gfx
+            PUSHI 3
+            call drawsprite
+            PUSHI 256               ; frog on the right (2 times bigger)
+            PUSHI 48
+            PUSHI 16
+            PUSHI 16
+            PUSHI frog_gfx
+            PUSHI 2
+            call drawsprite
+            PUSHI 22
+            PUSHI 5
             PUSHI 36
             PUSHI 9
-            PUSHI 0x0E
+            PUSHI YELLOW
             call drawbox
-            PUSHI 25                ; FINAL SCORE
-            PUSHI 5
-            PUSHI 0x0F
+            PUSHI 100
+            PUSHI 52
+            PUSHI WHITE
+            PUSHI 1
             PUSHI res_score
-            call printstr
-            PUSHI 50
-            PUSHI 5
-            PUSHI 0x0E
+            call drawtext
+            PUSHI 180
+            PUSHI 52
+            PUSHI YELLOW
             push word [player_score]
             PUSHI 4
             call printnum
-            PUSHI 25                ; LEVEL REACHED
-            PUSHI 7
-            PUSHI 0x0F
+            PUSHI 100
+            PUSHI 68
+            PUSHI WHITE
+            PUSHI 1
             PUSHI res_level
-            call printstr
-            PUSHI 50
-            PUSHI 7
-            PUSHI 0x0E
+            call drawtext
+            PUSHI 180
+            PUSHI 68
+            PUSHI YELLOW
             push word [current_level]
             PUSHI 4
             call printnum
-            PUSHI 25                ; FROGS HOME
-            PUSHI 9
-            PUSHI 0x0F
+            PUSHI 100
+            PUSHI 84
+            PUSHI WHITE
+            PUSHI 1
             PUSHI res_frogs
-            call printstr
-            PUSHI 50
-            PUSHI 9
-            PUSHI 0x0E
+            call drawtext
+            PUSHI 180
+            PUSHI 84
+            PUSHI YELLOW
             push word [frogs_home]
             PUSHI 4
             call printnum
-            PUSHI 25                ; BEST SCORE
-            PUSHI 11
-            PUSHI 0x0F
+            PUSHI 100
+            PUSHI 100
+            PUSHI WHITE
+            PUSHI 1
             PUSHI res_best
-            call printstr
-            PUSHI 50
-            PUSHI 11
-            PUSHI 0x0E
+            call drawtext
+            PUSHI 180
+            PUSHI 100
+            PUSHI YELLOW
             push word [best_score]
             PUSHI 4
             call printnum
-            cmp word [game_state], 2        ; player chose to exit: no buttons
+            cmp word [game_state], 2
             jne rs_buttons
             jmp rs_onlyexit
 rs_buttons:
-            ; ---- left button: ENTER = home screen (green, house picture) ----
+            ; ---- left button: ENTER = home screen (green frame) ----
             PUSHI 6
             PUSHI 14
             PUSHI 32
             PUSHI 8
-            PUSHI 0x0A
+            PUSHI LIGHTGREEN
             call drawbox
-            PUSHI 18
-            PUSHI 16
-            PUSHI 0x0E
+            PUSHI 88
+            PUSHI 124
+            PUSHI YELLOW
+            PUSHI 1
             PUSHI btn_enter
-            call printstr
-            PUSHI 19
-            PUSHI 18
-            PUSHI 0x0F
+            call centertext
+            PUSHI 88
+            PUSHI 140
+            PUSHI WHITE
+            PUSHI 1
             PUSHI btn_home1
-            call printstr
-            PUSHI 17
-            PUSHI 19
-            PUSHI 0x0F
+            call centertext
+            PUSHI 88
+            PUSHI 150
+            PUSHI WHITE
+            PUSHI 1
             PUSHI btn_home2
-            call printstr
-            ; ---- right button: ESC = exit (brown, door picture) ----
+            call centertext
+            ; ---- right button: ESC = exit (brown frame) ----
             PUSHI 42
             PUSHI 14
             PUSHI 32
             PUSHI 8
-            PUSHI 0x06
+            PUSHI BROWN
             call drawbox
-            PUSHI 55
-            PUSHI 16
-            PUSHI 0x0E
+            PUSHI 232
+            PUSHI 124
+            PUSHI YELLOW
+            PUSHI 1
             PUSHI btn_esc
-            call printstr
-            PUSHI 55
-            PUSHI 18
-            PUSHI 0x0F
+            call centertext
+            PUSHI 232
+            PUSHI 140
+            PUSHI WHITE
+            PUSHI 1
             PUSHI btn_exit1
-            call printstr
-            PUSHI 57
-            PUSHI 19
-            PUSHI 0x0F
+            call centertext
+            PUSHI 232
+            PUSHI 150
+            PUSHI WHITE
+            PUSHI 1
             PUSHI btn_exit2
-            call printstr
+            call centertext
+            call present
             call flushkeys
-rs_wait:    xor ah, ah              ; wait for ENTER or ESC
+rs_wait:    xor ah, ah
             int 0x16
-            cmp ah, 0x1C            ; ENTER
+            cmp ah, 0x1C
             je rs_again
-            cmp ah, 0x01            ; ESC
+            cmp ah, 0x01
             je rs_exit
             jmp rs_wait
 rs_again:   mov ax, 1
@@ -1677,10 +2160,11 @@ rs_again:   mov ax, 1
 rs_exit:    xor ax, ax
             ret
 rs_onlyexit:
-            PUSHI 17
-            PUSHI 0x0E
+            PUSHI 136
+            PUSHI YELLOW
             PUSHI res_exit_only
             call printcenter
+            call present
             call flushkeys
             call waitkey
             xor ax, ax
@@ -1691,15 +2175,14 @@ rs_onlyexit:
 ; Parameters : none
 ; Returns : AX = 1 to play again, 0 to exit
 ; Registers changed : AX
-endscreen:  mov ax, [player_score]  ; remember the best score
+endscreen:  mov ax, [player_score]
             cmp ax, [best_score]
             jbe es_show
             mov [best_score], ax
 es_show:    cmp word [game_state], 1
             jne es_results
-            call gameoverscreen     ; out of lives: show GAME OVER first
-es_results:
-            call resultscreen
+            call gameoverscreen
+es_results: call resultsscreen
             ret
 
 ; runprogram - intro, game, end screens; repeats if the player asks
@@ -1709,43 +2192,32 @@ runprogram:
 rp_again:   call initgame
             call splashscreen
             call waitkey
-            call drawbackground
-            call drawslots
-            call drawcars
-            call drawfrog
-            call drawhud
-            call hookvectors        ; from now on the ISRs run the game
-            call gameloop           ; wait here until the game is over
-            call unhookvectors      ; the original int 8 / int 9 are back
-            call endscreen          ; AX = 1 means back to the intro screen
+            call redrawscreen
+            call hookvectors
+            call gameloop
+            call unhookvectors
+            call endscreen
             cmp ax, 1
             je rp_again
             ret
 
-; waitkey - waits for any key press (BIOS keyboard service)
-;           Phase I only: Phase III replaces this with our own int 9 hook
+; waitkey - waits for any key press (BIOS keyboard service, int 16h)
 ; Parameters : none
 ; Registers changed : none
 waitkey:    push ax
-            xor ah, ah              ; service 0 - get keystroke
+            xor ah, ah
             int 0x16
             pop ax
             ret
 
-; restorescreen - clears the screen and puts the cursor back at top left
+; restorescreen - switches back to the normal text mode 3 (80 x 25), which
+;                 also clears the screen
 ; Parameters : none
 ; Registers changed : none
 restorescreen:
             push ax
-            push bx
-            push dx
-            call clrscr
-            mov ah, 2               ; BIOS video: set cursor position
-            xor bh, bh
-            xor dx, dx              ; row 0, column 0
+            mov ax, 0x0003
             int 0x10
-            pop dx
-            pop bx
             pop ax
             ret
 
@@ -1756,8 +2228,9 @@ exitprogram:
             mov ax, 0x4c00
             int 0x21
 
-; ================================ main ====================================
-start:      call hidecursor
+;main 
+start:      call buildgraphics
+            call setgraphicsmode
             call runprogram
             call restorescreen
             call exitprogram
