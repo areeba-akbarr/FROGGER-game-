@@ -1,5 +1,5 @@
 ; FROGGER  -  COAL Project    PHASE III: Interrupts + GRAPHICS MODE
-; Fall 2026  |  8088 Assembly  |  NASM  |  runs in DOSBox as a .COM file
+
 ; Build:  nasm frogger.asm -f bin -o frogger.com
 ; Run:    frogger.com   (intro screen, press a key, then play)
 ; Keys:   arrow keys move the frog,  ESC asks "Are you sure?"  (Y / N)
